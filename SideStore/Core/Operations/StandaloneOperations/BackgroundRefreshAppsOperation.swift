@@ -34,6 +34,7 @@ private let ReceivedApplicationState: @convention(c) (CFNotificationCenter?, Uns
 
 final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationContext, [String: Result<InstalledApp, Error>]>, @unchecked Sendable {
     let installedApps: [InstalledApp]
+    private let shortcutReadiness: Task<Void, Error>?
     
     var presentsFinishedNotification: Bool = true
     var ignoresServerNotFoundError: Bool = true
@@ -41,7 +42,8 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
     private let refreshIdentifier: String = UUID().uuidString
     private var runningApplications: Set<String> = []
     
-    init(installedApps: [InstalledApp], context: OperationContext) throws {
+    init(installedApps: [InstalledApp], context: OperationContext, shortcutReadiness: Task<Void, Error>? = nil) throws {
+        self.shortcutReadiness = shortcutReadiness
         self.installedApps = installedApps
         try super.init(context: context)
     }
@@ -107,9 +109,13 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
 
     private func refresh(_ apps: [InstalledApp]) async throws -> [String: Result<InstalledApp, Error>] {
         return try await withCheckedThrowingContinuation { continuation in
-            let group = AppManager.shared.refresh(apps, presentingViewController: nil)
-            group.beginInstallationHandler = { [weak self] (installedApp) in
-                guard let self = self else { return }
+            // Install both callbacks before refresh starts its detached task, even for fast failures.
+            let group = RefreshGroup(
+                dbContext: DatabaseManager.shared.persistentContainer.newBackgroundContext(),
+                shortcutReadiness: shortcutReadiness
+            )
+            group.beginInstallationHandler = { [weak self, weak group] (installedApp) in
+                guard let self, let group else { return }
                 guard installedApp.bundleIdentifier == StoreApp.altstoreAppID else { return }
                 
                 if let error = group.context.error {
@@ -124,6 +130,7 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
                 self.setProgress(100)
                 continuation.resume(returning: results)
             }
+            AppManager.shared.refresh(apps, presentingViewController: nil, group: group)
         }
     }
     

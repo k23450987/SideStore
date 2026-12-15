@@ -141,12 +141,22 @@ struct RefreshAllAppsIntent: AppIntent, CustomIntentMigratedAppIntent, Predictab
     {
         do
         {
+            let shortcut = ShortcutRefresh()
+            defer {
+                debugLog("[RefreshAllAppsIntent] total=\(String(format: "%.3f", shortcut.elapsed))s")
+            }
             // Request foreground execution at ~27 seconds to gracefully handle timeout.
             let deadline: ContinuousClock.Instant = .now + .seconds(27)
             
             try await withThrowingTaskGroup(of: Void.self) { taskGroup in
                 taskGroup.addTask {
-                    try await self.refreshAllApps()
+                    let readiness = startShortcutDeviceCheck(shortcut)
+                    defer { readiness?.cancel() }
+                    try await withTaskCancellationHandler {
+                        try await self.refreshAllApps(readiness: readiness)
+                    } onCancel: {
+                        readiness?.cancel()
+                    }
                 }
                 
                 taskGroup.addTask {
@@ -187,48 +197,47 @@ struct RefreshAllAppsIntent: AppIntent, CustomIntentMigratedAppIntent, Predictab
 @available(iOS 17.0, tvOS 17.0, *)
 private extension RefreshAllAppsIntent
 {
-    func refreshAllApps() async throws
+    func refreshAllApps(readiness: Task<Void, Error>?) async throws
     {
         try await DatabaseManager.shared.start()
         
         let context = DatabaseManager.shared.persistentContainer.newBackgroundContext()
         let installedApps = await context.perform { InstalledApp.fetchAppsForRefreshingAll(in: context) }
         
-        try await withCheckedThrowingContinuation { continuation in
-            let operation = try? AppManager.shared.backgroundRefresh(installedApps, presentsNotifications: self.presentsNotifications) { (result) in
-                do
-                {
-                    let results = try result.get()
-                    
-                    for (_, result) in results
-                    {
-                        guard case let .failure(error) = result else { continue }
-                        throw error
+        let candidates = installedApps.count
+        try Task.checkCancellation()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            do {
+                let operation = try AppManager.shared.backgroundRefresh(
+                    installedApps, presentsNotifications: self.presentsNotifications, shortcutReadiness: readiness
+                ) { result in
+                    // Keep the fetched managed objects' context alive through the detached refresh.
+                    defer { withExtendedLifetime(context) {} }
+                    do {
+                        let results = try result.get()
+                        let successes = results.values.filter {
+                            if case .success = $0 { return true }
+                            return false
+                        }.count
+                        debugLog("[RefreshAllAppsIntent] candidates=\(candidates), returned=\(results.count), succeeded=\(successes)")
+                        for case .failure(let error) in results.values {
+                            throw error
+                        }
+                        continuation.resume()
+                    } catch OperationError.noInstalledApps {
+                        debugLog("[RefreshAllAppsIntent] candidates=\(candidates), returned=0, succeeded=0")
+                        continuation.resume()
+                    } catch {
+                        continuation.resume(throwing: error)
                     }
-                    
-                    continuation.resume()
                 }
-                catch OperationError.noInstalledApps
-                {
-                    continuation.resume()
+                operation.ignoresServerNotFoundError = false
+                self.progress.addChild(operation.progress, withPendingUnitCount: 1)
+                Task {
+                    await self.operationActor.set(operation)
                 }
-                catch
-                {
-                    continuation.resume(throwing: error)
-                }
-            }
-            
-            guard let operation else {
-                debugLog("[RefreshAllAppsIntent] backgroundRefresh instance is nil")
-                return 
-            }
-            
-            operation.ignoresServerNotFoundError = false
-            
-            self.progress.addChild(operation.progress, withPendingUnitCount: 1)
-            
-            Task {
-                await self.operationActor.set(operation)
+            } catch {
+                continuation.resume(throwing: error)
             }
         }
     }

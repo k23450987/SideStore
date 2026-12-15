@@ -12,10 +12,12 @@ import MinimuxerCommon
 import Combine
 
 public var selectedGatewayBackendCache: GatewayBackend = .idevice
-public var remotePairingPortCache: UInt16 = AppConstants.Minimuxer.remotePairingPort
+@MainActor public private(set) var remotePairingPortCache: UInt16 = AppConstants.Minimuxer.remotePairingPort
 public var deviceProbeTimeoutCache: Int = AppConstants.Minimuxer.defaultTCPProbeTimeoutMs
 
+@MainActor
 public func syncMinimuxerBackendFromUserDefaults() {
+    remotePairingDiscovery.invalidate()
     let raw = UserDefaults.standard.minimuxerGatewayBackend
     selectedGatewayBackendCache = GatewayBackend(rawValue: raw) ?? .idevice
 
@@ -57,55 +59,40 @@ var ddiMountPath: String {
     FileManager.default.documentsDirectory.absoluteString
 }
 
-private func resolveDiscoveredRemotePairingPort() async -> UInt16? {
-    guard UserDefaults.standard.isAutoRetryRemotePairingPortEnabled else {
-        return nil
-    }
-    let overridePort = UserDefaults.standard.remotePairingPortOverride
-    if overridePort > 0 && overridePort <= 65535 {
-        return UInt16(overridePort)
-    }
-    if let resolved = await BonjourDiscoveryManager.resolveFirstService(
-        ofType: AppConstants.Minimuxer.remotePairingDaemonServiceType,
-        timeout: AppConstants.Bonjour.defaultDiscoveryTimeout,
-        isPreferredCandidate: { res in
-            res.interfaces.contains { $0.name == "lo0" || $0.name.hasPrefix("lo") }
+@MainActor private let remotePairingDiscovery = RemotePairingPortDiscovery()
+
+@MainActor
+private func resolveRemotePairingPort(throttled: Bool) async -> (port: UInt16, changed: Bool)? {
+    let defaults = UserDefaults.standard
+    guard !Task.isCancelled, defaults.isAutoRetryRemotePairingPortEnabled else { return nil }
+    let previous = remotePairingPortCache
+    let port: UInt16
+    if let manual = UInt16(exactly: defaults.remotePairingPortOverride), manual > 0 {
+        port = manual
+    } else {
+        let result = await remotePairingDiscovery.resolve(throttled: throttled) {
+            await BonjourDiscoveryManager.resolveFirstService(
+                ofType: AppConstants.Minimuxer.remotePairingDaemonServiceType,
+                timeout: AppConstants.Bonjour.defaultDiscoveryTimeout,
+                isPreferredCandidate: { res in
+                    res.interfaces.contains { $0.name == "lo0" || $0.name.hasPrefix("lo") }
+                }
+            )?.port
         }
-    ) {
-        debugLog("[SideStore] Discovered RemotePairing port via Bonjour: \(resolved.port)")
-        UserDefaults.standard.lastDiscoveredRemotePairingPort = Int(resolved.port)
-        return resolved.port
-    }
-    return nil
-}
-
-private var lastRemotePairingPortResolveTime: Date = .distantPast
-private var activeRemotePairingPortResolveTask: Task<UInt16?, Never>?
-
-private func resolveDiscoveredRemotePairingPortThrottled() async -> UInt16? {
-    let overridePort = UserDefaults.standard.remotePairingPortOverride
-    if overridePort > 0 && overridePort <= 65535 {
-        return UInt16(overridePort)
-    }
-
-    let now = Date()
-    guard now.timeIntervalSince(lastRemotePairingPortResolveTime) > 5.0 else {
-        return nil
-    }
-
-    if let inFlight = activeRemotePairingPortResolveTask {
-        return await inFlight.value
-    }
-
-    let task = Task<UInt16?, Never> {
-        defer {
-            activeRemotePairingPortResolveTask = nil
-            lastRemotePairingPortResolveTime = Date()
+        guard let result, result > 0, !Task.isCancelled,
+              defaults.isAutoRetryRemotePairingPortEnabled,
+              defaults.remotePairingPortOverride == 0 else { return nil }
+        port = result
+        if defaults.lastDiscoveredRemotePairingPort != Int(port) {
+            defaults.lastDiscoveredRemotePairingPort = Int(port)
         }
-        return await resolveDiscoveredRemotePairingPort()
     }
-    activeRemotePairingPortResolveTask = task
-    return await task.value
+    if port != remotePairingPortCache {
+        debugLog("[SideStore] Updating RemotePairing port from \(remotePairingPortCache) to \(port)")
+        remotePairingPortCache = port
+        minimuxer.set(MinimuxerParams(remotePairingPort: port))
+    }
+    return (port, port != previous)
 }
 
 private func isRetriableRemotePairingError(_ error: Error) -> Bool {
@@ -139,10 +126,7 @@ private func withRemotePairingRetry<T>(_ operation: () async throws -> T) async 
             throw error
         }
 
-        if let newPort = await resolveDiscoveredRemotePairingPortThrottled(), newPort != remotePairingPortCache {
-            debugLog("[SideStore] Operation failed with retriable error (\(error)), updating RemotePairing port from \(remotePairingPortCache) -> \(newPort) and retrying...")
-            remotePairingPortCache = newPort
-            minimuxer.set(MinimuxerParams(remotePairingPort: newPort))
+        if await resolveRemotePairingPort(throttled: true)?.changed == true {
             return try await operation()
         }
         throw error
@@ -179,10 +163,8 @@ func bindConnectionConfig() async {
             }
             switch failed.protocolType {
                 case .rppairing:
-                    if let discovered = await resolveDiscoveredRemotePairingPort() {
-                        remotePairingPortCache = discovered
-                        minimuxer.set(MinimuxerParams(remotePairingPort: discovered))
-                        return ServicePort(protocolType: .rppairing, port: discovered)
+                    if let discovered = await resolveRemotePairingPort(throttled: false) {
+                        return ServicePort(protocolType: .rppairing, port: discovered.port)
                     }
                     return failed
                 case .lockdown:
@@ -201,7 +183,12 @@ func getDeviceConnectionMode() async -> DeviceConnectionMode {
 
 public func isMinimuxerReady() async -> Result<Bool, MinimuxerError> {
     let isEnabled = CellularRefreshManager.shared.isEnabled
-    return await minimuxer.core.isReady(withNetworkCheck: !isEnabled)
+    let result = await minimuxer.core.isReady(withNetworkCheck: !isEnabled)
+    if case .success(true) = result, minimuxerPairingProtocol() != UserDefaults.standard.activePairingProtocol {
+        // At cold start the first live check can precede the observer's endpoint update.
+        await PairingFileManager.shared.confirmActivePairing()
+    }
+    return result
 }
 
 public func ensureMinimuxerReady() async throws {
@@ -216,6 +203,61 @@ public func ensureMinimuxerReady() async throws {
                 throw error.asOperationError
             }
         }
+    }
+}
+
+func startShortcutDeviceCheck(_ shortcut: ShortcutRefresh) -> Task<Void, Error>? {
+    let defaults = UserDefaults.standard
+    guard !CellularRefreshManager.shared.isEnabled, defaults.useLocalVPN else { return nil }
+    let active = minimuxerPairingProtocol()
+    if active == .unknown {
+        // The pairing protocol may only exist on disk until the first successful connection.
+        guard PairingFileManager.shared.pairingForStartup()?.mode == .rppairing else { return nil }
+    } else if active != .rppairing {
+        return nil
+    }
+    return Task { try await checkShortcutDevice(shortcut) }
+}
+
+private func checkShortcutDevice(_ shortcut: ShortcutRefresh) async throws {
+    defer {
+        debugLog("[RefreshAllAppsIntent] device check finished at \(String(format: "%.3f", shortcut.elapsed))s")
+    }
+    do {
+        try await shortcut.waitForDevice {
+            switch await isMinimuxerReady() {
+            case .success(true):
+                return .ready
+            case .success(false):
+                throw OperationError.noDevice(reason: "Device is not ready")
+            case .failure(let error):
+                switch error {
+                case .noConnection where shortcut.elapsed < 0.25:
+                    // NWPathMonitor may not have delivered its first Wi-Fi path yet.
+                    return .starting
+                case .noDevice where minimuxerPairingProtocol() == .rppairing:
+                    // Local VPN has an interface but the observer hasn't committed the IP yet.
+                    // A known IP failing the TCP check is .invalidVPN and must fail immediately.
+                    return .missingEndpoint
+                case .notStarted, .pairingNotLoaded:
+                    if let startupError = AppBootManager.shared.minimuxerStartupError {
+                        throw startupError.asOperationError
+                    }
+                    if !AppBootManager.shared.needsPairingPrompt && !UserDefaults.standard.isPairingReset {
+                        return .starting
+                    }
+                default:
+                    break
+                }
+                throw error.asOperationError
+            }
+        } discoveryActive: {
+            await remotePairingDiscovery.isResolving
+        } refreshEndpoint: {
+            await minimuxer.network.refreshEndpoint()
+        }
+    } catch ShortcutRefresh.TimedOut.expired {
+        throw OperationError.noDevice(reason: "Shortcut device initialization timed out after 3 seconds")
     }
 }
 

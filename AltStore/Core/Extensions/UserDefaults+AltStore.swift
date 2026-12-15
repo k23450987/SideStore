@@ -585,7 +585,8 @@ public extension UserDefaults
             #keyPath(UserDefaults.isCellularRefreshEnabled): false,
             #keyPath(UserDefaults.turnOffDataShortcutName): "TurnOffData",
             #keyPath(UserDefaults.turnOnDataShortcutName): "TurnOnData",
-            #keyPath(UserDefaults.isPairingReset): true,
+            // Only an explicit reset blocks recovery of files supplied before first launch.
+            #keyPath(UserDefaults.isPairingReset): false,
             #keyPath(UserDefaults.isDebugModeEnabled): false,
             #keyPath(UserDefaults.isDeviceRegistered): false,
 

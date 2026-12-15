@@ -145,7 +145,18 @@ final class PipelineRunner: Sendable
         
         /* Minimuxer Readiness Check */
         do {
-            try await ensureMinimuxerReady()
+            if let readiness = group.shortcutReadiness {
+                let started = ProcessInfo.processInfo.systemUptime
+                defer {
+                    let waited = ProcessInfo.processInfo.systemUptime - started
+                    debugLog("[RefreshAllAppsIntent] additional device wait=\(String(format: "%.3f", waited))s")
+                }
+                try await readiness.value
+                guard !readiness.isCancelled else { throw OperationError.cancelled }
+                try Task.checkCancellation()
+            } else {
+                try await ensureMinimuxerReady()
+            }
         } catch let opError as OperationError {
             group.error = opError
             for operation in operations {

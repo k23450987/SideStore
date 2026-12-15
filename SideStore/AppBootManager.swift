@@ -9,12 +9,18 @@
 import Foundation
 import UIKit
 import Minimuxer
+import MinimuxerCommon
 
 public final class AppBootManager {
     public static let shared = AppBootManager()
     
     private let lock = NSLock()
     
+    private var cachedStartupError: MinimuxerError?
+    var minimuxerStartupError: MinimuxerError? {
+        lock.withLock { cachedStartupError }
+    }
+
     private var cachedNeedsPairingPrompt = false
     public var needsPairingPrompt: Bool {
         get { lock.withLock { cachedNeedsPairingPrompt } }
@@ -30,23 +36,30 @@ public final class AppBootManager {
     private init() {}
     
 
-    public nonisolated func startMinimuxer(pairingFile: String) async throws {
+    public nonisolated func startMinimuxer(pairingFile: String, selectedProtocol: PairingProtocol? = nil) async throws {
         debugLog("[AppBootManager] startMinimuxer() entered")
         defer { debugLog("[AppBootManager] startMinimuxer() exited") }
         
+        lock.withLock { cachedStartupError = nil }
         if UserDefaults.standard.enableEMPforWireguard {
             debugLog("[AppBootManager] Starting EMProxy before minimuxer...")
             try await startEMProxy()
         }
 
-        let preferred = PairingFileManager.shared.preferredProtocol
-        try await minimuxerStart(pairingFile, preferred: preferred)
+        let preferred = selectedProtocol ?? PairingFileManager.shared.preferredProtocol
+        do {
+            try await minimuxerStart(pairingFile, preferred: preferred)
+        } catch {
+            lock.withLock { cachedStartupError = error as? MinimuxerError }
+            throw error
+        }
         
         // Validate the pairing by trying to fetch the UDID
         do {
             debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection starting...")
-            let deviceUDID = try await fetchUDID(forceLive: true)
-            debugLog("[AppBootManager] startMinimuxer(): Minimuxer fetchUDID() based connection test SUCCEEDED. UDID: \(deviceUDID)")
+            try await fetchUDID(forceLive: true)
+            await PairingFileManager.shared.confirmActivePairing()
+            debugLog("[AppBootManager] startMinimuxer(): Device connection verified")
             self.needsPairingPrompt = false
         } catch {
             if case MinimuxerError.invalidPairing = error {
@@ -130,10 +143,7 @@ public final class AppBootManager {
             debugLog("[AppBootManager] performBootSequence(): Minimuxer check starting")
             defer { debugLog("[AppBootManager] performBootSequence(): Minimuxer check completed") }
             
-            debugLog("[AppBootManager] Migrating pairing files if needed...")
-            PairingFileManager.shared.migratePairingFilesIfNeeded()
-            
-            guard let pf = PairingFileManager.shared.fetchPairingFile() else {
+            guard let pairing = PairingFileManager.shared.pairingForStartup() else {
                 #if !targetEnvironment(simulator)
                 self.needsPairingPrompt = true
                 #endif
@@ -141,7 +151,7 @@ public final class AppBootManager {
             }
 
             do {
-                try await self.startMinimuxer(pairingFile: pf)
+                try await self.startMinimuxer(pairingFile: pairing.rawContent, selectedProtocol: pairing.mode)
             } catch {
                 debugLog("[AppBootManager] Failed to start minimuxer: \(error)")
             }

@@ -1,0 +1,71 @@
+name: Personal SideStore IPA
+
+on:
+  workflow_dispatch:
+  # Build on initial setup and workflow changes. Source-only builds remain manual.
+  push:
+    branches: [develop]
+    paths: ['.github/workflows/personal-ipa.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Run regression tests and build SideStore.ipa
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Test device readiness and Bonjour concurrency
+        run: |
+          xcodebuild -version
+          xcrun swiftc -parse-as-library -swift-version 5 \
+            SideStore/Core/DeviceApi/ShortcutRefresh.swift \
+            scripts/ci/ShortcutReadinessTests.swift \
+            -o "$RUNNER_TEMP/shortcut-tests"
+          "$RUNNER_TEMP/shortcut-tests"
+
+      - name: Test Anisette client info compatibility
+        run: |
+          xcrun swiftc -parse-as-library -swift-version 5 \
+            SideStore/Core/Anisette/AnisetteClientInfo.swift \
+            scripts/ci/AnisetteClientInfoTests.swift \
+            -o "$RUNNER_TEMP/anisette-tests"
+          "$RUNNER_TEMP/anisette-tests"
+
+      - name: Test pairing recovery with the pinned minimuxer parser
+        run: |
+          common=Dependencies/minimuxer/Common
+          xcrun swiftc -parse-as-library -swift-version 5 -module-name MinimuxerCommon \
+            -emit-library -static -emit-module -emit-module-path "$RUNNER_TEMP/MinimuxerCommon.swiftmodule" \
+            "$common/ConcurrencyUtils.swift" "$common/MinimuxerConstants.swift" \
+            "$common/PairingProtocol.swift" "$common/PairingFile.swift" \
+            -o "$RUNNER_TEMP/libMinimuxerCommon.a"
+          xcrun swiftc -parse-as-library -swift-version 5 -I "$RUNNER_TEMP" \
+            SideStore/Core/Pairing/PairingRecovery.swift \
+            scripts/ci/PairingRecoveryTests.swift -L "$RUNNER_TEMP" -lMinimuxerCommon \
+            -o "$RUNNER_TEMP/pairing-tests"
+          "$RUNNER_TEMP/pairing-tests"
+
+      - name: Build and check the IPA
+        run: |
+          brew install ldid xcbeautify
+          version="$(python3 scripts/ci/workflow.py get-marketing-version)"
+          python3 scripts/ci/workflow.py set-marketing-version "$version-shortcut.$GITHUB_RUN_NUMBER+$(git rev-parse --short HEAD)"
+          python3 scripts/ci/workflow.py build
+          unzip -tq SideStore.ipa
+          unzip -Z1 SideStore.ipa | grep -E '^Payload/[^/]+\.app/Info\.plist$'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: SideStore.ipa
+          archive: false
+          if-no-files-found: error
+          retention-days: 7

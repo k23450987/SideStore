@@ -683,11 +683,14 @@ final class AppManager: ObservableObject, @unchecked Sendable
     @discardableResult
     func backgroundRefresh(_ installedApps: [InstalledApp],
                            presentsNotifications: Bool = false,
+                           shortcutReadiness: Task<Void, Error>? = nil,
                            completionHandler: @escaping (Result<[String: Result<InstalledApp, Error>], Error>) -> Void) throws -> BackgroundRefreshAppsOperation
     {
         let dbBackgroundContext = DatabaseManager.shared.persistentContainer.newBackgroundContext()
         let context = StandaloneOperationContext(steps: .backgroundRefreshApps, dbBackgroundContext: dbBackgroundContext)
-        let backgroundRefreshAppsOperation = try BackgroundRefreshAppsOperation(installedApps: installedApps, context: context)
+        let backgroundRefreshAppsOperation = try BackgroundRefreshAppsOperation(
+            installedApps: installedApps, context: context, shortcutReadiness: shortcutReadiness
+        )
         Task.detached {
             do {
                 backgroundRefreshAppsOperation.presentsFinishedNotification = presentsNotifications

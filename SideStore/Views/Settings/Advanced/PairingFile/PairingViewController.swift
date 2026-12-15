@@ -42,7 +42,6 @@ final class PairingViewController: NSObject {
             picker.delegate = self
             picker.shouldShowFileExtensions = true
             vc.present(picker, animated: true)
-            UserDefaults.standard.isPairingReset = false
         })
         #endif
         
