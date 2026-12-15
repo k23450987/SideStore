@@ -191,8 +191,9 @@ public class InstalledApp: BaseEntity, InstalledAppProtocol
     }
     
     @objc public var hasUpdate: Bool {
-        // Basic validation
-        guard isActive,
+        // This fork is updated by installing its own IPA, independently of the source.
+        guard bundleIdentifier != StoreApp.altstoreAppID,
+              isActive,
               let storeApp = self.storeApp,
               let latestVersion = storeApp.latestSupportedVersion else
         {
@@ -360,7 +361,10 @@ public extension InstalledApp
     {
         let fetchRequest = InstalledApp.fetchRequest() as NSFetchRequest<InstalledApp>
         
-        fetchRequest.predicate = NSPredicate(format: "%K == YES", #keyPath(InstalledApp.hasUpdate))
+        // SQLite can match a saved hasUpdate flag without evaluating the Swift getter.
+        fetchRequest.predicate = NSPredicate(format: "%K == YES AND %K != %@",
+                                             #keyPath(InstalledApp.hasUpdate),
+                                             #keyPath(InstalledApp.bundleIdentifier), StoreApp.altstoreAppID)
         
         return fetchRequest
     }

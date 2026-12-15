@@ -677,7 +677,10 @@ private extension MyAppsViewController
         // let fetchRequest = StoreApp.fetchRequest()
         // fetchRequest.includesPendingChanges = true // isActive might not be persisted to disk
         
-        let predicate = NSPredicate(format: "%K == YES AND %K != nil", #keyPath(InstalledApp.isActive), #keyPath(InstalledApp.storeApp))
+        let predicate = NSPredicate(format: "%K == YES AND %K != nil AND %K != %@",
+                                    #keyPath(InstalledApp.isActive),
+                                    #keyPath(InstalledApp.storeApp),
+                                    #keyPath(InstalledApp.bundleIdentifier), StoreApp.altstoreAppID)
         let activeSourceApps = InstalledApp.all(satisfying: predicate, in: DatabaseManager.shared.viewContext)
                     
         let unsupportedUpdates = activeSourceApps.compactMap { (installedApp) -> StoreApp? in

@@ -64,11 +64,17 @@ jobs:
       - name: Build and check the IPA
         run: |
           brew install ldid xcbeautify
-          version="$(python3 scripts/ci/workflow.py get-marketing-version)"
-          python3 scripts/ci/workflow.py set-marketing-version "$version-shortcut.$GITHUB_RUN_NUMBER+$(git rev-parse --short HEAD)"
+          base="$(python3 scripts/ci/workflow.py get-marketing-version)"
+          commit="$(python3 scripts/ci/workflow.py commit-id)"
+          version="$(python3 scripts/ci/workflow.py compute-normalized "$base" "$GITHUB_RUN_NUMBER" "$commit")"
+          python3 scripts/ci/workflow.py set-marketing-version "$version"
           python3 scripts/ci/workflow.py build
           unzip -tq SideStore.ipa
-          unzip -Z1 SideStore.ipa | grep -E '^Payload/[^/]+\.app/Info\.plist$'
+          plist="$(unzip -Z1 SideStore.ipa | grep -E '^Payload/[^/]+\.app/Info\.plist$')"
+          actual="$(unzip -p SideStore.ipa "$plist" | plutil -extract CFBundleShortVersionString raw -o - -)"
+          echo "SideStore $actual"
+          test "$actual" = "$version"
+          echo "SideStore $actual" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v7
         with:
