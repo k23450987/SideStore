@@ -47,6 +47,14 @@ jobs:
             -o "$RUNNER_TEMP/active-app-tests"
           "$RUNNER_TEMP/active-app-tests"
 
+      - name: Test cellular refresh dates and partial failures
+        run: |
+          xcrun swiftc -parse-as-library -swift-version 5 \
+            SideStore/Core/Operations/RefreshProfiles.swift \
+            scripts/ci/CellularRefreshTests.swift \
+            -o "$RUNNER_TEMP/cellular-refresh-tests"
+          "$RUNNER_TEMP/cellular-refresh-tests"
+
       - name: Test Anisette client info compatibility
         run: |
           xcrun swiftc -parse-as-library -swift-version 5 \

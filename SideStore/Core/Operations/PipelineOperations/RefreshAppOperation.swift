@@ -21,69 +21,76 @@ final class RefreshAppOperation: BasePipelineOperation<InstallAppOperationContex
         }
         try await super.executePreconditionCheck(parentProgress: parentProgress)
         
-        guard let profiles = self.context.provisioningProfiles else {
-            throw OperationError.invalidParameters("RefreshAppOperation.execute: self.context.provisioningProfiles is nil")
+        guard self.context.targetAppBundle != nil, let app = self.context.installedApp else {
+            throw OperationError.invalidParameters("Missing installed app for '\(self.context.bundleIdentifier)'.")
         }
-        
-        guard let appBundle = self.context.targetAppBundle else {
-            throw OperationError.invalidParameters("RefreshAppOperation: context.targetAppBundle is nil")
+        let mainID = self.context.targetBundleIdentifier
+        guard let profiles = self.context.provisioningProfiles,
+              let refreshProfiles = RefreshProfiles(profiles, mainBundleID: mainID, useMainProfile: self.context.useMainProfile) else {
+            throw OperationError.invalidParameters("Missing main profile for '\(mainID)'.")
         }
         self.setProgress(10)
-        
+
+        let batch = PendingProfileBatch(bundleID: self.context.bundleIdentifier,
+                                        appID: app.objectID,
+                                        profiles: refreshProfiles,
+                                        certStatus: self.context.targetCertStatus,
+                                        progress: self.progress)
         if self.context.isCellularRefreshGroup {
-            debugLog("[RefreshAppOperation] Queueing \(self.context.bundleIdentifier) into batch profile injection (isCellularRefreshGroup = true)")
-            self.context.sharedContext.addPendingProfileBatch(PendingProfileBatch(
-                bundleID: self.context.bundleIdentifier,
-                profiles: profiles.values.map { $0.data },
-                app: self.context.installedApp,
-                certStatus: self.context.targetCertStatus
-            ))
+            self.context.sharedContext.addPendingProfileBatch(batch)
             self.setProgress(85)
-            guard let app = self.context.installedApp else {
-                throw OperationError.invalidParameters("RefreshAppOperation: context.installedApp is nil")
-            }
             return app
         }
-        
+
+        await CellularRefreshManager.shared.turnOffDataIfNeeded()
         do {
-            await CellularRefreshManager.shared.turnOffDataIfNeeded()
-            for p in profiles {
-                try await installProvisioningProfiles(p.value.data)
-            }
-            await CellularRefreshManager.shared.turnOnDataIfNeeded()
+            try await batch.installProfiles()
         } catch {
             await CellularRefreshManager.shared.turnOnDataIfNeeded()
             throw error
         }
-        
+        await CellularRefreshManager.shared.turnOnDataIfNeeded()
+
         self.setProgress(80)
         let dbContext = self.context.dbBackgroundContext
-        
         let installedApp = try await dbContext.perform {
-            try self.updateInstalledApp(for: appBundle, profiles: profiles, in: dbContext)
+            try batch.updateInstalledApp(in: dbContext)
         }
-        
         self.setProgress(100)
         return installedApp
     }
-    
-    private func updateInstalledApp(for appBundle: ALTApplication, profiles: [String: ALTProvisioningProfile], in dbContext: NSManagedObjectContext) throws -> InstalledApp {
-        self.setProgress(self.progress.completedUnitCount + 1)
-        
-        guard let mainApp = self.context.installedApp,
-              let installedApp = dbContext.object(with: mainApp.objectID) as? InstalledApp else {
-            throw OperationError.invalidParameters("Could not find installed database record for '\(appBundle.name)'")
-        }
-        installedApp.update(provisioningProfile: profiles.values.first!)
-        
-        if let certStatus = self.context.targetCertStatus {
-            installedApp.certificateStatus = certStatus
-        }
+}
 
-        for installedExtension in installedApp.appExtensions {
-            guard let provisioningProfile = profiles[installedExtension.bundleIdentifier] else { continue }
-            installedExtension.update(provisioningProfile: provisioningProfile)
+/// Keep the Core Data object ID across queues, and retain the profiles until installation succeeds.
+struct PendingProfileBatch {
+    let bundleID: String
+    let appID: NSManagedObjectID
+    let profiles: RefreshProfiles<ALTProvisioningProfile>
+    let certStatus: CertificateStatus?
+    let progress: Progress
+
+    func installProfiles() async throws {
+        try await profiles.install { profile in
+            try Task.checkCancellation()
+            guard !progress.isCancelled else { throw CancellationError() }
+            try await installProvisioningProfiles(profile.data)
         }
-        return installedApp
+    }
+
+    func updateInstalledApp(in dbContext: NSManagedObjectContext) throws -> InstalledApp {
+        guard let app = try dbContext.existingObject(with: appID) as? InstalledApp, !app.isDeleted else {
+            throw OperationError.invalidParameters("Could not find installed database record for '\(bundleID)'.")
+        }
+        app.update(provisioningProfile: profiles.main)
+        if let certStatus {
+            app.certificateStatus = certStatus
+        }
+        for appExtension in app.appExtensions {
+            if let profile = profiles.profile(forExtension: appExtension.bundleIdentifier,
+                                              customID: appExtension.customBundleIdentifier) {
+                appExtension.update(provisioningProfile: profile)
+            }
+        }
+        return app
     }
 }

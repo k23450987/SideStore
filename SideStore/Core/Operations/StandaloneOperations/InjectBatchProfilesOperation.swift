@@ -10,60 +10,47 @@ import Foundation
 import CoreData
 import SideSign
 
-final class InjectBatchProfilesOperation: BaseStandaloneOperation<StandaloneOperationContext, Void>, @unchecked Sendable {
+final class InjectBatchProfilesOperation: BaseStandaloneOperation<StandaloneOperationContext, [String: Result<InstalledApp, Error>]>, @unchecked Sendable {
     let batches: [PendingProfileBatch]
-    var onAppCompleted: (@Sendable (String) -> Void)?
 
-    init(
-        batches: [PendingProfileBatch],
-        context: StandaloneOperationContext,
-        onAppCompleted: (@Sendable (String) -> Void)? = nil
-    ) throws {
+    init(batches: [PendingProfileBatch], context: StandaloneOperationContext) throws {
         self.batches = batches
-        self.onAppCompleted = onAppCompleted
         try super.init(context: context)
     }
 
-    override func execute(parentProgress: Progress?) async throws {
-        let startTime = CFAbsoluteTimeGetCurrent()
-        debugLog("[InjectBatchProfilesOperation] execute() started")
-        defer {
-            let elapsed = CFAbsoluteTimeGetCurrent() - startTime
-            debugLog("[InjectBatchProfilesOperation] execute() took: \(String(format: "%.3fs", elapsed))")
-        }
+    override func execute(parentProgress: Progress?) async throws -> [String: Result<InstalledApp, Error>] {
         try await super.executePreconditionCheck(parentProgress: parentProgress)
+        debugLog("[InjectBatchProfilesOperation] Running batch injection for \(batches.count) app(s)")
 
-        guard !self.batches.isEmpty else {
-            debugLog("[InjectBatchProfilesOperation] No pending profiles collected across batch, skipping")
-            return
-        }
-
-        debugLog("[InjectBatchProfilesOperation] Running batch injection for \(self.batches.count) app(s)")
-
-        await CellularRefreshManager.shared.turnOffDataIfNeeded()
-        for batch in self.batches {
-            debugLog("[InjectBatchProfilesOperation] Installing \(batch.profiles.count) profile(s) for \(batch.bundleID)...")
-            for profileData in batch.profiles {
-                try await installProvisioningProfiles(profileData)
-            }
-
-            if let installedApp = batch.app, let dbContext = installedApp.managedObjectContext {
-                debugLog("[InjectBatchProfilesOperation] Updating database record for \(batch.bundleID)...")
-                try await dbContext.perform {
-                    if let certStatus = batch.certStatus {
-                        installedApp.certificateStatus = certStatus
-                    }
-                    if dbContext.hasChanges {
-                        try dbContext.save()
+        let manager = CellularRefreshManager.shared
+        let dbContext = self.context.dbBackgroundContext
+        var results = [String: Result<InstalledApp, Error>]()
+        await refreshCellularBatch(
+            batches,
+            turnOffData: { _ = await manager.turnOffDataIfNeeded() },
+            turnOnData: { _ = await manager.turnOnDataIfNeeded() },
+            refresh: { batch in
+                guard !self.isCancelled else { throw CancellationError() }
+                try await batch.installProfiles()
+                return try await dbContext.perform {
+                    do {
+                        let app = try batch.updateInstalledApp(in: dbContext)
+                        if dbContext.hasChanges { try dbContext.save() }
+                        return app
+                    } catch {
+                        // This context is dedicated to the batch. Never save a failed
+                        // app's dates along with the next successful app.
+                        dbContext.rollback()
+                        throw error
                     }
                 }
+            },
+            completed: { batch, result in
+                results[batch.bundleID] = result
+                batch.progress.completedUnitCount = 100
             }
-
-            self.onAppCompleted?(batch.bundleID)
-            debugLog("[InjectBatchProfilesOperation] Successfully processed \(batch.bundleID)")
-        }
-        await CellularRefreshManager.shared.turnOnDataIfNeeded()
-        debugLog("[InjectBatchProfilesOperation] Batch profile injection completed for all \(self.batches.count) app(s)")
+        )
         self.setProgress(100)
+        return results
     }
 }

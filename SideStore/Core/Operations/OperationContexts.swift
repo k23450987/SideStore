@@ -214,30 +214,23 @@ class PipelineOperationContext: OperationContext
     }
 }
 
-struct PendingProfileBatch {
-    let bundleID: String
-    let profiles: [Data]
-    let app: InstalledApp?
-    let certStatus: CertificateStatus?
-}
-
 final class SharedPipelineContext: @unchecked Sendable
 {
     private let lock = NSLock()
     private var rawAppIDs: [ALTAppID]?
     private var rawAppGroups: [ALTAppGroup]?
 
-    private var rawPendingProfiles: [String: PendingProfileBatch] = [:]
-    private var rawHasInjectedProfiles: Bool = false
+    private var pendingProfiles: [String: PendingProfileBatch] = [:]
 
-    var pendingProfiles: [String: PendingProfileBatch] {
-        get { lock.withLock { rawPendingProfiles } }
-        set { lock.withLock { rawPendingProfiles = newValue } }
+    func hasPendingProfiles(for bundleID: String) -> Bool {
+        lock.withLock { pendingProfiles[bundleID] != nil }
     }
 
-    var hasInjectedProfiles: Bool {
-        get { lock.withLock { rawHasInjectedProfiles } }
-        set { lock.withLock { rawHasInjectedProfiles = newValue } }
+    func takePendingProfiles() -> [String: PendingProfileBatch] {
+        lock.withLock {
+            defer { pendingProfiles.removeAll() }
+            return pendingProfiles
+        }
     }
 
     var appIDs: [ALTAppID]? {
@@ -259,7 +252,7 @@ final class SharedPipelineContext: @unchecked Sendable
     }
 
     func addPendingProfileBatch(_ batch: PendingProfileBatch) {
-        lock.withLock { rawPendingProfiles[batch.bundleID] = batch }
+        lock.withLock { pendingProfiles[batch.bundleID] = batch }
     }
 }
 

@@ -221,20 +221,8 @@ final class PipelineRunner: Sendable
             while let _ = try await taskGroup.next() {}
         }
 
-        // Run standalone batch profile injection if cellular refresh group with at least 2 operations
-        if isCellularRefreshGroup && operationsCount >= 2 && !group.sharedContext.pendingProfiles.isEmpty {
-            debugLog("[PipelineRunner] Starting batch profile injection for \(group.sharedContext.pendingProfiles.count) app(s)...")
-            let injectContext = StandaloneOperationContext(steps: .injectBatchProfiles, dbBackgroundContext: group.dbContext)
-            let injectOp = try InjectBatchProfilesOperation(
-                batches: Array(group.sharedContext.pendingProfiles.values),
-                context: injectContext,
-                onAppCompleted: { [weak self] bundleID in
-                    if let op = operations.first(where: { $0.bundleIdentifier == bundleID }) {
-                        self?.progress.progress(for: op)?.completedUnitCount = 100
-                    }
-                }
-            )
-            try await injectOp.execute()
+        if isCellularRefreshGroup {
+            try await finishCellularRefreshes(operations, group: group)
         }
 
         await MainActor.run {
@@ -244,6 +232,43 @@ final class PipelineRunner: Sendable
         return group
     }
     
+    private func finishCellularRefreshes(_ operations: [AppOperation], group: RefreshGroup) async throws {
+        // Preparation runs concurrently. Restore the order selected by Refresh All,
+        // including SideStore last, and leave any preparation failures untouched.
+        var pending = group.sharedContext.takePendingProfiles()
+        let batches = operations.compactMap { pending.removeValue(forKey: $0.bundleIdentifier) }
+        guard !batches.isEmpty else { return }
+
+        let dbContext = DatabaseManager.shared.persistentContainer.newBackgroundContext()
+        let context = StandaloneOperationContext(steps: .injectBatchProfiles, dbBackgroundContext: dbContext)
+        let injection = try InjectBatchProfilesOperation(batches: batches, context: context)
+        let results = try await injection.execute()
+        var didRefresh = false
+        for operation in operations {
+            let bundleID = operation.bundleIdentifier
+            guard let result = results[bundleID] else { continue }
+            switch result {
+            case .success(let app):
+                recordSuccess(app, bundleID: bundleID, operation: operation, group: group)
+                didRefresh = true
+                if bundleID == StoreApp.altstoreAppID {
+                    do {
+                        try await scheduleExpirationWarning(for: app, in: dbContext)
+                    } catch {
+                        debugLog("[PipelineRunner] Failed to schedule expiration warning: \(error)")
+                    }
+                }
+            case .failure(let error):
+                recordFailure(error, operation: operation, group: group)
+            }
+        }
+
+        if didRefresh {
+            await MainActor.run { DatabaseManager.shared.viewContext.processPendingChanges() }
+            await WidgetDataManager.publishCurrentInstalledApps(in: dbContext)
+        }
+    }
+
     func performOperation(for operation: AppOperation, handler: PipelineExecutionHandler, group: RefreshGroup, operationsCount: Int = 1) async throws {
         debugLog("[AppManager] performOperation: Starting execution for app: \(operation.bundleIdentifier)")
         defer {
@@ -254,6 +279,11 @@ final class PipelineRunner: Sendable
         }
         do {
             let result = try await self.performPipeline(for: operation, handler: handler, group: group, operationsCount: operationsCount)
+            // Queued profiles have not yet been installed. The batch owns their
+            // results, expiration reminders and widget update.
+            if group.isCellularRefreshGroup && group.sharedContext.hasPendingProfiles(for: operation.bundleIdentifier) {
+                return
+            }
             if operationsCount <= 1 {
                 progress.set(nil, for: operation)
                 debugLog("[AppManager] performOperation: completed successfully. progress was reset for installedApp: \(result.bundleIdentifier)")
@@ -274,51 +304,59 @@ final class PipelineRunner: Sendable
                 debugLog("[AppManager] perform(): Failed to save InstalledApp to database. \(error.localizedDescription)")
             }
             
-            group.set(.success(result), forAppWithBundleIdentifier: bundleID)
-            debugLog("[AppManager] performOperation: Execution SUCCESS for app: \(operation.bundleIdentifier)")
-            
-            let elapsed = CFAbsoluteTimeGetCurrent() - group.operationStartTime
-            operation.logSummary(status: "SUCCESS", elapsed: elapsed)
-            
+            recordSuccess(result, bundleID: bundleID, operation: operation, group: group)
             debugLog("[AppManager] performOperation: Reloading widget timelines...")
             await WidgetDataManager.publishCurrentInstalledApps(in: dbContext)
             debugLog("[AppManager] performOperation: Reloading COMPLETE for widget timelines.")
             
-            if result.bundleIdentifier == StoreApp.altstoreAppID {
-                let context = StandaloneOperationContext(steps: .scheduleExpirationWarningNotification, dbBackgroundContext: group.dbContext)
-                let scheduleNotifOp = try ScheduleExpirationWarningNotificationOperation(
-                    installedApp: result,
-                    context: context
-                )
-                try await scheduleNotifOp.execute()
+            if bundleID == StoreApp.altstoreAppID {
+                try await scheduleExpirationWarning(for: result, in: dbContext)
             }
             await CellularRefreshManager.shared.turnOnDataIfNeeded()
         } catch {
             await CellularRefreshManager.shared.turnOnDataIfNeeded()
-            progress.set(nil, for: operation)
-            
-            let elapsed = CFAbsoluteTimeGetCurrent() - group.operationStartTime
-            let isCancelled = Task.isCancelled || error is CancellationError
-            let status = isCancelled ? "CANCELLED" : "FAILED"
-            if isCancelled {
-                debugLog("[AppManager] performOperation: Execution CANCELLED for app: \(operation.bundleIdentifier)")
-            } else {
-                debugLog("[AppManager] performOperation: Execution FAILED for app: \(operation.bundleIdentifier) with error: \(error.localizedDescription)")
-            }
-            operation.logSummary(status: status, elapsed: elapsed, error: error)
-            
-            if isCancelled {
-                // Cancellation error is logged and ignored
-                group.set(.failure(OperationError.cancelled), forAppWithBundleIdentifier: operation.bundleIdentifier)
-                return
-            }
-            
-            let mappedError = logger.getMappedError(for: operation, error: error)
-            
-            logger.log(error, operation: operation.loggedErrorOperation, app: operation.app)
-            
-            group.set(.failure(mappedError), forAppWithBundleIdentifier: operation.bundleIdentifier)
+            recordFailure(error, operation: operation, group: group)
         }
+    }
+
+    private func scheduleExpirationWarning(for app: InstalledApp, in dbContext: NSManagedObjectContext) async throws {
+        let context = StandaloneOperationContext(steps: .scheduleExpirationWarningNotification, dbBackgroundContext: dbContext)
+        let notification = try ScheduleExpirationWarningNotificationOperation(installedApp: app, context: context)
+        try await notification.execute()
+    }
+
+    private func recordSuccess(_ result: InstalledApp, bundleID: String, operation: AppOperation, group: RefreshGroup) {
+        group.set(.success(result), forAppWithBundleIdentifier: bundleID)
+        debugLog("[AppManager] performOperation: Execution SUCCESS for app: \(operation.bundleIdentifier)")
+
+        let elapsed = CFAbsoluteTimeGetCurrent() - group.operationStartTime
+        operation.logSummary(status: "SUCCESS", elapsed: elapsed)
+    }
+
+    private func recordFailure(_ error: Error, operation: AppOperation, group: RefreshGroup) {
+        progress.set(nil, for: operation)
+
+        let elapsed = CFAbsoluteTimeGetCurrent() - group.operationStartTime
+        let isCancelled = Task.isCancelled || error is CancellationError
+        let status = isCancelled ? "CANCELLED" : "FAILED"
+        if isCancelled {
+            debugLog("[AppManager] performOperation: Execution CANCELLED for app: \(operation.bundleIdentifier)")
+        } else {
+            debugLog("[AppManager] performOperation: Execution FAILED for app: \(operation.bundleIdentifier) with error: \(error.localizedDescription)")
+        }
+        operation.logSummary(status: status, elapsed: elapsed, error: error)
+
+        if isCancelled {
+            // Cancellation error is logged and ignored
+            group.set(.failure(OperationError.cancelled), forAppWithBundleIdentifier: operation.bundleIdentifier)
+            return
+        }
+
+        let mappedError = logger.getMappedError(for: operation, error: error)
+
+        logger.log(error, operation: operation.loggedErrorOperation, app: operation.app)
+
+        group.set(.failure(mappedError), forAppWithBundleIdentifier: operation.bundleIdentifier)
     }
     
     private func performPipeline(for operation: AppOperation, handler: PipelineExecutionHandler, group: RefreshGroup, operationsCount: Int = 1) async throws -> InstalledApp

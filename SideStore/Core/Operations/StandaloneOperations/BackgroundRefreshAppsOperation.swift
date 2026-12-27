@@ -172,10 +172,18 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
             let content = UNMutableNotificationContent()
             
             var shouldPresentAlert = true
+            var failureTitle = NSLocalizedString("Failed to Refresh Apps", comment: "")
             
             do {
                 let results = try result.get()
                 shouldPresentAlert = !results.isEmpty
+                let successes = results.values.filter {
+                    if case .success = $0 { return true }
+                    return false
+                }.count
+                if successes > 0 && successes < results.count {
+                    failureTitle = String(format: NSLocalizedString("Refreshed %d of %d Apps", comment: ""), successes, results.count)
+                }
                 
                 for (_, result) in results {
                     guard case let .failure(error) = result else { continue }
@@ -190,13 +198,13 @@ final class BackgroundRefreshAppsOperation: BaseStandaloneOperation<OperationCon
                     shouldPresentAlert = false
                 default:
                     self.debugLog("Failed to refresh apps in background: \(opError)")
-                    content.title = NSLocalizedString("Failed to Refresh Apps", comment: "")
+                    content.title = failureTitle
                     content.body = opError.localizedDescription
                     shouldPresentAlert = true
                 }
             } catch {
                 self.debugLog("Failed to refresh apps in background: \(error)")
-                content.title = NSLocalizedString("Failed to Refresh Apps", comment: "")
+                content.title = failureTitle
                 content.body = error.localizedDescription
                 shouldPresentAlert = true
             }
