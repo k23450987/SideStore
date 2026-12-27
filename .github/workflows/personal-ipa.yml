@@ -39,6 +39,14 @@ jobs:
             -o "$RUNNER_TEMP/shortcut-tests"
           "$RUNNER_TEMP/shortcut-tests"
 
+      - name: Test local active app limits and reactivation
+        run: |
+          xcrun swiftc -parse-as-library -swift-version 5 \
+            AltStore/Core/Model/ActiveAppPolicy.swift \
+            scripts/ci/ActiveAppPolicyTests.swift \
+            -o "$RUNNER_TEMP/active-app-tests"
+          "$RUNNER_TEMP/active-app-tests"
+
       - name: Test Anisette client info compatibility
         run: |
           xcrun swiftc -parse-as-library -swift-version 5 \

@@ -35,26 +35,14 @@ extension SettingsViewController
         case betaTesting
         case advancedSettings
         case diagnostics    // diagnostics section, will be enabled on release builds only on swipe down with 3 fingers 3 times
-        // case macDirtyCow
     }
     
     private enum AppRefreshRow: Int, CaseIterable
     {
         case backgroundRefresh
-        case noIdleTimeout        
+        case noIdleTimeout
         case addToSiri
         case disableAppLimit
-        
-        static var allCases: [AppRefreshRow] {
-            var c: [AppRefreshRow] = [.backgroundRefresh, .noIdleTimeout, .addToSiri]
-
-            // conditional entries go at the last to preserve ordering
-            if UserDefaults.standard.isCowExploitSupported || !ProcessInfo().sparseRestorePatched
-            {
-                c.append(.disableAppLimit)
-            }
-            return c
-        }
     }
     
     private enum CreditsRow: Int, CaseIterable
@@ -138,7 +126,11 @@ final class SettingsViewController: UITableViewController
     
     @IBOutlet private var backgroundRefreshSwitch: UISwitch!
     @IBOutlet private var noIdleTimeoutSwitch: UISwitch!
+    #if os(tvOS)
+    @IBOutlet private var disableAppLimitSwitch: UISegmentedControl!
+    #else
     @IBOutlet private var disableAppLimitSwitch: UISwitch!
+    #endif
     @IBOutlet private var betaUpdatesSwitch: UISwitch!
     @IBOutlet private var verboseOperationsLoggingSwitch: UISwitch!
     @IBOutlet private var altSignVerboseLoggingSwitch: UISwitch!
@@ -431,7 +423,11 @@ private extension SettingsViewController
         // AppRefreshRow
         self.backgroundRefreshSwitch.isOn = UserDefaults.standard.isBackgroundRefreshEnabled
         self.noIdleTimeoutSwitch.isOn = UserDefaults.standard.isIdleTimeoutDisableEnabled
+        #if os(tvOS)
+        self.disableAppLimitSwitch.selectedSegmentIndex = UserDefaults.standard.isAppLimitDisabled ? 1 : 0
+        #else
         self.disableAppLimitSwitch.isOn = UserDefaults.standard.isAppLimitDisabled
+        #endif
 
         // BetaTestingRow
         self.betaUpdatesSwitch.isOn = UserDefaults.standard.isBetaUpdatesEnabled
@@ -534,7 +530,11 @@ private extension SettingsViewController
             }
             else
             {
-                settingsHeaderFooterView.secondaryLabel.text = NSLocalizedString("Enable Background Refresh to automatically refresh apps in the background when connected to Wi-Fi. \n\nEnable Disable Idle Timeout to allow SideStore to keep your device awake during a refresh or install of any apps.", comment: "")
+                settingsHeaderFooterView.secondaryLabel.text = NSLocalizedString("""
+                    Background Refresh renews apps automatically on Wi-Fi. Disable Idle Timeout keeps your device awake during installs and refreshes.
+
+                    Ignore Local App Limit keeps new installs active and skips the prompt to deactivate another app. Device and App ID limits still apply.
+                    """, comment: "")
             }
             
         case .display:
@@ -582,22 +582,9 @@ private extension SettingsViewController
                     comment: ""
                 )
             }
-            
 
-            
         case .diagnostics:
             settingsHeaderFooterView.primaryLabel.text = NSLocalizedString("DIAGNOSTICS", comment: "")
-            
-        // case .macDirtyCow:
-        //     if isHeader
-        //     {
-        //         settingsHeaderFooterView.primaryLabel.text = NSLocalizedString("MACDIRTYCOW", comment: "")
-        //     }
-        //     else
-        //     {
-        //         settingsHeaderFooterView.secondaryLabel.text = NSLocalizedString("If you've removed the 3-sideloaded app limit via the MacDirtyCow exploit, disable this setting to sideload more than 3 apps at a time.", comment: "")
-        //     }
-            
         }
     }
     
@@ -611,18 +598,6 @@ private extension SettingsViewController
         
         let size = settingsHeaderFooterView.contentView.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
         return size.height
-    }
-    
-    private func isSectionHidden(_ section: Section) -> Bool
-    {
-        switch section
-        {
-        // case .macDirtyCow:
-        //     let isHidden = !(UserDefaults.standard.isCowExploitSupported && UserDefaults.standard.isDebugModeEnabled)
-        //     return isHidden
-            
-        default: return false
-        }
     }
 }
 
@@ -689,17 +664,11 @@ private extension SettingsViewController
     }
     
     @IBAction func toggleDisableAppLimit(_ sender: UISwitch) {
-        if UserDefaults.standard.isCowExploitSupported || !ProcessInfo().sparseRestorePatched {
-            // accept state change only when valid
-            UserDefaults.standard.isAppLimitDisabled = sender.isOn
-            
-            // TODO: Here we force reload the activeAppsLimit after detecting change in isAppLimitDisabled
-            //       Why do we need to do this, once identified if this is intentional and working as expected, remove this todo
-            if UserDefaults.standard.activeAppsLimit != nil
-            {
-                UserDefaults.standard.activeAppsLimit = InstalledApp.freeAccountActiveAppsLimit
-            }
-        }
+        #if os(tvOS)
+        UserDefaults.standard.isAppLimitDisabled = self.disableAppLimitSwitch.selectedSegmentIndex == 1
+        #else
+        UserDefaults.standard.isAppLimitDisabled = sender.isOn
+        #endif
     }
     
     @IBAction func toggleVerboseOperationsLogging(_ sender: UISwitch) {
@@ -1002,7 +971,6 @@ extension SettingsViewController
         let section = Section.allCases[section]
         switch section
         {
-        case _ where isSectionHidden(section): return 0
         case .signIn: return (self.activeTeam == nil) ? 1 : 0
         case .account: return (self.activeTeam == nil) ? 0 : (self.accountStatus == .completed ? 3 : 4)
         case .appRefresh: return AppRefreshRow.allCases.count
@@ -1037,26 +1005,6 @@ extension SettingsViewController
                 }
             }
         }
-        
-
-        if AppRefreshRow.AllCases().count == 1
-        {
-            if let cell = cell as? InsetGroupTableViewCell,
-               indexPath.section == Section.appRefresh.rawValue,
-               indexPath.row == AppRefreshRow.backgroundRefresh.rawValue
-            {
-                cell.style = .single
-            }
-        }
-        
-        if let cell = cell as? InsetGroupTableViewCell,
-               indexPath.section == Section.appRefresh.rawValue,
-               indexPath.row == AppRefreshRow.allCases.count-1      // last row
-        {
-            cell.setValue(3, forKey: "style")
-        }
-        
-        
         return cell
     }
     
@@ -1065,10 +1013,9 @@ extension SettingsViewController
         let section = Section.allCases[section]
         switch section
         {
-        case _ where isSectionHidden(section): return nil
         case .signIn where self.activeTeam != nil: return nil
         case .account where self.activeTeam == nil: return nil
-        case .signIn, .account, .patreon, .display, .appRefresh, .techyThings, .credits, .advancedSettings, .betaTesting, .diagnostics /* ,.macDirtyCow */:
+        case .signIn, .account, .patreon, .display, .appRefresh, .techyThings, .credits, .advancedSettings, .betaTesting, .diagnostics:
             let headerView = tableView.dequeueReusableHeaderFooterView(withIdentifier: "HeaderFooterView") as! SettingsHeaderFooterView
             self.prepare(headerView, for: section, isHeader: true)
             return headerView
@@ -1082,9 +1029,7 @@ extension SettingsViewController
         let section = Section.allCases[section]
         switch section
         {
-        case _ where isSectionHidden(section): return nil
         case .signIn where self.activeTeam != nil: return nil
-        // case .signIn, .patreon, .display, .appRefresh, .techyThings, .macDirtyCow:
         case .signIn, .patreon, .display, .appRefresh, .techyThings, .betaTesting:
             let footerView = tableView.dequeueReusableHeaderFooterView(withIdentifier: "HeaderFooterView") as! SettingsHeaderFooterView
             self.prepare(footerView, for: section, isHeader: false)
@@ -1099,7 +1044,6 @@ extension SettingsViewController
         let section = Section.allCases[section]
         switch section
         {
-        case _ where isSectionHidden(section): return 1.0
         case .signIn where self.activeTeam != nil: return 1.0
         case .account where self.activeTeam == nil: return 1.0
         case .signIn, .account, .patreon, .display, .appRefresh, .techyThings, .credits, .advancedSettings, .betaTesting, .diagnostics:
@@ -1115,10 +1059,8 @@ extension SettingsViewController
         let section = Section.allCases[section]
         switch section
         {
-        case _ where isSectionHidden(section): return 1.0
         case .signIn where self.activeTeam != nil: return 1.0
         case .account where self.activeTeam == nil: return 1.0            
-        // case .signIn, .patreon, .display, .appRefresh, .techyThings, .macDirtyCow:
         case .signIn, .patreon, .display, .appRefresh, .techyThings, .betaTesting:
             let height = self.preferredHeight(for: self.prototypeHeaderFooterView, in: section, isHeader: false)
             return height
@@ -1373,9 +1315,7 @@ extension SettingsViewController
                 hostingController.title = NSLocalizedString("Experimental Features", comment: "")
                 self.prepare(for: UIStoryboardSegue(identifier: "diagnostics", source: self, destination: hostingController), sender: nil)
             }
-            
-            
-        // case .account, .patreon, .display, .instructions, .macDirtyCow: break
+
         case .patreon, .display, .instructions, .betaTesting: break
         }
         

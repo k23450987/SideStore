@@ -1045,19 +1045,17 @@ private extension MyAppsViewController
     {
         var message: String
         
-        if UserDefaults.standard.activeAppLimitIncludesExtensions
+        if UserDefaults.standard.isAppLimitDisabled
+        {
+            message = NSLocalizedString("SideStore is ignoring the local app limit. Tap Activate to move an installed app back to the active list or reinstall a deactivated app from its backup. Device and App ID limits still apply.", comment: "")
+        }
+        else if UserDefaults.standard.activeAppLimitIncludesExtensions
         {
             message = NSLocalizedString("Non-developer Apple IDs are limited to 3 apps and app extensions. Inactive apps don't count towards your total, but cannot be opened until activated.", comment: "")
         }
         else
         {
             message = NSLocalizedString("Non-developer Apple IDs are limited to 3 apps. Inactive apps are backed up and uninstalled so they don't count towards your total, but will be reinstalled with all their data when activated again.", comment: "")
-            
-            if UserDefaults.standard.isAppLimitDisabled
-            {
-                message += "\n\n"
-                message += NSLocalizedString("If you're using the MacDirtyCow exploit to remove the 3-app limit, you can install up to 10 apps and app extensions instead.", comment: "")
-            }
         }
                 
         let alertController = UIAlertController(title: NSLocalizedString("What are inactive apps?", comment: ""), message: message, preferredStyle: .alert)
@@ -1288,7 +1286,30 @@ private extension MyAppsViewController
                 }
             }
                     
-            if !UserDefaults.standard.isAppLimitDisabled && UserDefaults.standard.activeAppsLimit != nil
+            let policy = UserDefaults.standard.activeAppPolicy
+            if policy.ignoresLimit {
+                guard !installedApp.isActive, AppManager.shared.refreshProgress(for: installedApp) == nil else { return }
+            }
+
+            // Older builds could mark a successful install inactive without uninstalling it.
+            // Only correct the selected app, and never replace a live app with SideBackup.
+            if !UserDefaults.standard.isLegacyDeactivationSupported,
+               policy.canReactivateInPlace(
+                   appInstalled: UTType(installedApp.installedAppUTI)?.isDeclared == true,
+                   backupInstalled: UTType(installedApp.installedBackupAppUTI)?.isDeclared == true
+               ), let context = installedApp.managedObjectContext {
+                installedApp.isActive = true
+                do {
+                    try context.save()
+                    await WidgetDataManager.publishCurrentInstalledApps(in: context)
+                } catch {
+                    installedApp.isActive = false
+                    finish(.failure(error))
+                }
+                return
+            }
+
+            if policy.limit != nil
             {
                 self.promptToDeactivateApp(for: installedApp) { result in
                     installedApp.managedObjectContext?.perform {
@@ -1969,7 +1990,7 @@ extension MyAppsViewController
                 headerView.layoutMargins.left = self.view.layoutMargins.left
                 headerView.layoutMargins.right = self.view.layoutMargins.right
                 
-                if UserDefaults.standard.activeAppsLimit == nil || UserDefaults.standard.isAppLimitDisabled
+                if UserDefaults.standard.activeAppPolicy.limit == nil
                 {
                     headerView.textLabel.text = NSLocalizedString("Installed", comment: "")
                 }
@@ -2548,9 +2569,9 @@ extension MyAppsViewController: UICollectionViewDropDelegate
     
     func collectionView(_ collectionView: UICollectionView, dropSessionDidUpdate session: UIDropSession, withDestinationIndexPath destinationIndexPath: IndexPath?) -> UICollectionViewDropProposal
     {
+        let policy = UserDefaults.standard.activeAppPolicy
         guard
-            !UserDefaults.standard.isAppLimitDisabled,
-            let activeAppsLimit = UserDefaults.standard.activeAppsLimit,
+            policy.limit != nil,
             let installedApp = session.items.first?.localObject as? InstalledApp
         else { return UICollectionViewDropProposal(operation: .cancel) }
         
@@ -2619,10 +2640,8 @@ extension MyAppsViewController: UICollectionViewDropDelegate
                 return UICollectionViewDropProposal(operation: .move, intent: .insertAtDestinationIndexPath)
             }
             
-            let activeAppsCount = (self.activeAppsDataSource.fetchedResultsController.fetchedObjects ?? []).map { $0.requiredActiveSlots }.reduce(0, +)
-            let availableActiveApps = max(activeAppsLimit - activeAppsCount, 0)
-            
-            if installedApp.requiredActiveSlots <= availableActiveApps
+            let usedSlots = (self.activeAppsDataSource.fetchedResultsController.fetchedObjects ?? []).reduce(0) { $0 + $1.requiredActiveSlots }
+            if policy.hasRoom(for: installedApp.requiredActiveSlots, usedSlots: usedSlots)
             {
                 // Enough active app slots, so no need to deactivate app first.
                 return UICollectionViewDropProposal(operation: .copy, intent: .insertAtDestinationIndexPath)

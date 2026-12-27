@@ -144,19 +144,16 @@ final class AppManager: ObservableObject, @unchecked Sendable
 
 
     func appsToDeactivate(for installedApp: InstalledApp) -> [InstalledApp]? {
-        guard !UserDefaults.standard.isAppLimitDisabled,
-              let activeAppsLimit = UserDefaults.standard.activeAppsLimit
-        else { return nil }
+        let policy = UserDefaults.standard.activeAppPolicy
+        guard policy.limit != nil else { return nil }
 
         let activeApps = InstalledApp.fetchActiveApps(in: DatabaseManager.shared.viewContext)
             .filter { $0.resignedBundleIdentifier != installedApp.resignedBundleIdentifier }
             .filter { ($0.team?.type ?? .unknown) == .free }
             .sorted { ($0.name, $0.refreshedDate) < ($1.name, $1.refreshedDate) }
 
-        let activeAppsCount = activeApps.map(\.requiredActiveSlots).reduce(0, +)
-        let availableActiveApps = max(activeAppsLimit - activeAppsCount, 0)
-
-        guard installedApp.requiredActiveSlots > availableActiveApps else { return nil }
+        let usedSlots = activeApps.reduce(0) { $0 + $1.requiredActiveSlots }
+        guard !policy.hasRoom(for: installedApp.requiredActiveSlots, usedSlots: usedSlots) else { return nil }
         return activeApps.filter { $0.bundleIdentifier != StoreApp.altstoreAppID }
     }
     

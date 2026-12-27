@@ -307,17 +307,9 @@ private extension SignInOperation {
                     otherTeam.isActiveTeam = false
                 }
 
-                let isSparseRestorePatched   = ProcessInfo().sparseRestorePatched
-                let isAppLimitDisabled       = UserDefaults.standard.isAppLimitDisabled
-
-                UserDefaults.standard.activeAppsLimit = nil
-                if team.type == .free {
-                    if !isAppLimitDisabled && isSparseRestorePatched ||
-                        isAppLimitDisabled && !isSparseRestorePatched 
-                    {
-                        UserDefaults.standard.activeAppsLimit = InstalledApp.freeAccountActiveAppsLimit
-                    }
-                }
+                // Preserve the default for this team and OS even while the local check is off.
+                let hasAppLimit = team.type == .free && ProcessInfo.processInfo.sparseRestorePatched
+                UserDefaults.standard.activeAppsLimit = hasAppLimit ? InstalledApp.freeAccountActiveAppsLimit : nil
             }
             
             try context.save()

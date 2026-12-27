@@ -21,19 +21,7 @@ public enum CertificateStatus: Equatable, Sendable {
 
 extension InstalledApp
 {
-    public static var freeAccountActiveAppsLimit: Int {
-        if UserDefaults.standard.isAppLimitDisabled
-        {
-            // MacDirtyCow exploit allows users to remove 3-app limit, so return 10 to match App ID limit per-week.
-            // Don't return nil because that implies there is no limit, which isn't quite true due to App ID limit.
-            return 10
-        }
-        else
-        {
-            // Free developer accounts are limited to only 3 active sideloaded apps at a time as of iOS 13.3.1.
-            return 3
-        }
-    }
+    public static let freeAccountActiveAppsLimit = ActiveAppPolicy.freeAccountLimit
 }
 
 public protocol InstalledAppProtocol: Fetchable

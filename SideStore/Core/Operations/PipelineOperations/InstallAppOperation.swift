@@ -141,17 +141,14 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
                 )
                 installedApp.appExtensions = installedExtensions
                 self.context.beginInstallationHandler?(installedApp)
-                self.updateActiveAppsStatus(
-                    for: installedApp,
-                    provisioningProfiles: provisioningProfiles,
-                    in: backgroundContext
-                )
             }
             
-            // This preserves our data in a serilized format that will be restored at boot onyl if installtion actually completed indicated by embedded provision uuid being different.
+            // On the next launch, restore the staged data only if the embedded profile changed.
             let isSelfReinstall = !isDifferentSideStore &&
                                    installedApp.storeApp?.bundleIdentifier.range(of: Bundle.Info.appbundleIdentifier) != nil
             if isSelfReinstall {
+                // SideStore suspends during its own install, so stage its status before serializing.
+                self.updateActiveAppsStatus(for: installedApp, provisioningProfiles: provisioningProfiles, in: backgroundContext)
                 if let _ = provisioningProfiles[self.context.targetBundleIdentifier],
                    let appGroup = Bundle.main.altstoreAppGroup,
                    let containerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) 
@@ -193,9 +190,10 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
         
         self.setProgress(90)
         
-        // Phase 3: Post-install CoreData write — update refreshedDate
+        // Only activate a regular app after the device accepts the installation.
         if !isDifferentSideStore && !isSelfReinstall && !isSideBackup {
             await backgroundContext.perform {
+                self.updateActiveAppsStatus(for: installedApp, provisioningProfiles: provisioningProfiles, in: backgroundContext)
                 installedApp.refreshedDate = Date()
             }
         }
@@ -354,34 +352,20 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
     private func updateActiveAppsStatus(for installedApp: InstalledApp,
                                         provisioningProfiles: [String: ALTProvisioningProfile],
                                         in backgroundContext: NSManagedObjectContext
-    ){
-        if let sideloadedAppsLimit = UserDefaults.standard.activeAppsLimit,
-               provisioningProfiles.contains(where: { $1.isFreeProvisioningProfile == true })
-        {
-            // When installing these new profiles, AltServer will remove all non-active profiles to ensure we remain under limit.
-            let fetchRequest = InstalledApp.activeAppsFetchRequest()
-            fetchRequest.includesPendingChanges = false
-            
-            // Only free-cert-signed apps count against the free limit
-            var activeApps = InstalledApp.fetch(fetchRequest, in: backgroundContext)
-                                         .filter { ($0.team?.type ?? .unknown) == .free }
-            
-            if !activeApps.contains(installedApp) {
-                let activeAppsCount = activeApps.map { $0.requiredActiveSlots }.reduce(0, +)
-                
-                let availableActiveApps = max(sideloadedAppsLimit - activeAppsCount, 0)
-                if installedApp.requiredActiveSlots <= availableActiveApps {
-                    // This app has not been explicitly activated, but there are enough slots available,
-                    // so implicitly activate it.
-                    installedApp.isActive = true
-                    activeApps.append(installedApp)
-                } else {
-                    installedApp.isActive = false
-                }
-            }
-        } else {
+    ) {
+        let policy = UserDefaults.standard.activeAppPolicy
+        guard policy.limit != nil, provisioningProfiles.values.contains(where: { $0.isFreeProvisioningProfile }) else {
             installedApp.isActive = true
+            return
         }
+
+        let fetchRequest = InstalledApp.activeAppsFetchRequest()
+        fetchRequest.includesPendingChanges = false
+        let activeApps = InstalledApp.fetch(fetchRequest, in: backgroundContext).filter { $0.team?.type == .free }
+        guard !activeApps.contains(installedApp) else { return }
+
+        let usedSlots = activeApps.reduce(0) { $0 + $1.requiredActiveSlots }
+        installedApp.isActive = policy.hasRoom(for: installedApp.requiredActiveSlots, usedSlots: usedSlots)
     }
         
     private func suspendToHomeScreen() async {
