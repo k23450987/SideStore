@@ -363,7 +363,7 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
                                         provisioningProfiles: [String: ALTProvisioningProfile],
                                         in backgroundContext: NSManagedObjectContext
     ) {
-        let policy = UserDefaults.standard.activeAppPolicy
+        let policy = installedApp.signingAppPolicy
         guard policy.limit != nil, provisioningProfiles.values.contains(where: { $0.isFreeProvisioningProfile }) else {
             installedApp.isActive = true
             return

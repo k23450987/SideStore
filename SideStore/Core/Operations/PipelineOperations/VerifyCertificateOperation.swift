@@ -37,9 +37,9 @@ final class VerifyCertificateOperation: BasePipelineOperation<InstallAppOperatio
         
         do {
             // 2. Obtain active portal certificates directly from Apple Developer Portal
-            let portalCertificates = try await TaskChainCoalescer.shared.coalesce(key: "verify_certificates_\(team.identifier)") {
-                try await self.context.signer.portal.fetchCertificates(team: team)
-            }
+            let portalCertificates = try await SigningAccounts.fetchCertificates(
+                team: team, portal: context.signer.portal, session: context.signer.session
+            )
             
             self.setProgress(30)
             
@@ -97,14 +97,6 @@ final class VerifyCertificateOperation: BasePipelineOperation<InstallAppOperatio
             await self.persistStateIfChanged(bundleID: bundleID, status: finalStatus, initialStatus: initialStatus)
             self.setProgress(100)
         } catch {
-            if let id = context.signer.additionalID, let portalError = error as? DeveloperPortalError {
-                switch portalError {
-                case .incorrectCredentials, .requiresTwoFactorAuthentication, .accountRepairRequired:
-                    try? SigningVault.disconnect(id)
-                    throw SigningAccountError.reconnect
-                default: break
-                }
-            }
             await self.persistStateIfChanged(bundleID: bundleID, status: finalStatus, initialStatus: initialStatus)
             throw error
         }

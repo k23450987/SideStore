@@ -67,6 +67,7 @@ class MyAppsViewController: UICollectionViewController
     
     // Cache
     private var cachedUpdateSizes = [String: CGSize]()
+    private lazy var accountSizingBanner = AppBannerView(frame: .zero)
     
     private var activeTeam: ALTTeam?
     
@@ -690,26 +691,46 @@ private extension MyAppsViewController
     
     func usesAdditionalAccount(_ app: InstalledApp) -> Bool {
         guard SigningAccounts.configured, !app.bundleIdentifier.isAltStoreAppID else { return false }
-        if let team = app.team { return !team.isActiveTeam }
         guard let directory = try? SigningAccounts.savedDirectory() else { return true }
         return (try? directory.owner(of: app)) != directory.primary
     }
 
     func showSigningAccount(for app: InstalledApp, in banner: AppBannerView) {
+        let additional = usesAdditionalAccount(app)
+        // Cells are reused between primary, secondary and single-account apps.
+        banner.subtitleLabel.numberOfLines = additional ? 0 : 1
+        banner.subtitleLabel.adjustsFontSizeToFitWidth = !additional
+        banner.subtitleLabel.lineBreakMode = additional ? .byCharWrapping : .byTruncatingTail
         guard SigningAccounts.configured else { return }
         let owner: String
-        if !usesAdditionalAccount(app) {
+        if !additional {
             owner = signingText("Primary")
         } else {
             owner = app.team?.account?.appleID ?? signingText("Check signing account")
         }
         let subtitle = banner.subtitleLabel.text ?? ""
-        banner.subtitleLabel.text = [owner, subtitle].filter { !$0.isEmpty }.joined(separator: " · ")
+        banner.subtitleLabel.text = [owner, subtitle].filter { !$0.isEmpty }.joined(separator: additional ? "\n" : " · ")
         banner.accessibilityLabel = [banner.accessibilityLabel, owner].compactMap { $0 }.joined(separator: ", ")
+    }
+
+    func signingBannerHeight(for app: InstalledApp, width: CGFloat) -> CGFloat {
+        guard usesAdditionalAccount(app) else { return 88 }
+        let banner = accountSizingBanner
+        banner.button.resetDisplayState()
+        if app.isActive { banner.button.configure(for: app) }
+        let title = app.isActive ? (banner.button.title(for: .normal) ?? "") : NSLocalizedString("ACTIVATE", comment: "")
+        banner.configure(for: app, action: .custom(title), showSourceIcon: false)
+        showSigningAccount(for: app, in: banner)
+        let margins = view.layoutMargins
+        let size = CGSize(width: max(1, width - margins.left - margins.right), height: 0)
+        let fit = banner.systemLayoutSizeFitting(size, withHorizontalFittingPriority: .required,
+                                                verticalFittingPriority: .fittingSizeLevel)
+        return max(88, ceil(fit.height))
     }
 
     func fetchAppIDs()
     {
+        guard AuthManager.shared.isAuthenticated else { return }
         AppManager.shared.syncAppIDs { (result) in
             do
             {
@@ -1303,7 +1324,7 @@ private extension MyAppsViewController
                 }
             }
                     
-            let policy = UserDefaults.standard.activeAppPolicy
+            let policy = installedApp.signingAppPolicy
             if policy.ignoresLimit {
                 guard !installedApp.isActive, AppManager.shared.refreshProgress(for: installedApp) == nil else { return }
             }
@@ -2063,12 +2084,12 @@ extension MyAppsViewController
         case .activeApps, .inactiveApps:
             let footerView = collectionView.dequeueReusableSupplementaryView(ofKind: UICollectionView.elementKindSectionFooter, withReuseIdentifier: "InstalledAppsFooter", for: indexPath) as! InstalledAppsCollectionFooterView
             
-            guard let team = self.activeTeam else { return footerView }
             if let directory = try? SigningAccounts.savedDirectory(), directory.accounts.count > 1 {
                 footerView.textLabel.text = String(format: signingText("%d signing accounts"), directory.accounts.count)
                 footerView.textLabel.isHidden = false
                 return footerView
             }
+            guard let team = self.activeTeam else { return footerView }
             switch team.type
             {
             case .free:
@@ -2495,7 +2516,9 @@ extension MyAppsViewController: UICollectionViewDelegateFlowLayout
             return size
             
         case .activeApps, .inactiveApps:
-            return CGSize(width: collectionView.bounds.width, height: 88)
+            let width = collectionView.bounds.width
+            let app = self.dataSource.item(at: indexPath)
+            return CGSize(width: width, height: signingBannerHeight(for: app, width: width))
         }
     }
     
@@ -2521,7 +2544,7 @@ extension MyAppsViewController: UICollectionViewDelegateFlowLayout
         
         func appIDsFooterSize() -> CGSize
         {
-            guard let _ = self.activeTeam else { return .zero }
+            guard self.activeTeam != nil || SigningAccounts.configured else { return .zero }
             
             // let indexPath = IndexPath(row: 0, section: section.rawValue)
             // let footerView = self.collectionView(collectionView, viewForSupplementaryElementOfKind: UICollectionView.elementKindSectionFooter, at: indexPath) as! InstalledAppsCollectionFooterView
@@ -2602,10 +2625,9 @@ extension MyAppsViewController: UICollectionViewDropDelegate
     
     func collectionView(_ collectionView: UICollectionView, dropSessionDidUpdate session: UIDropSession, withDestinationIndexPath destinationIndexPath: IndexPath?) -> UICollectionViewDropProposal
     {
-        let policy = UserDefaults.standard.activeAppPolicy
         guard
-            policy.limit != nil,
-            let installedApp = session.items.first?.localObject as? InstalledApp
+            let installedApp = session.items.first?.localObject as? InstalledApp,
+            installedApp.signingAppPolicy.limit != nil
         else { return UICollectionViewDropProposal(operation: .cancel) }
         
         // Retrieve header attributes for location calculations.
@@ -2673,8 +2695,10 @@ extension MyAppsViewController: UICollectionViewDropDelegate
                 return UICollectionViewDropProposal(operation: .move, intent: .insertAtDestinationIndexPath)
             }
             
-            let usedSlots = (self.activeAppsDataSource.fetchedResultsController.fetchedObjects ?? []).reduce(0) { $0 + $1.requiredActiveSlots }
-            if policy.hasRoom(for: installedApp.requiredActiveSlots, usedSlots: usedSlots)
+            let usedSlots = (self.activeAppsDataSource.fetchedResultsController.fetchedObjects ?? [])
+                .filter { $0.team?.type == .free }
+                .reduce(0) { $0 + $1.requiredActiveSlots }
+            if installedApp.signingAppPolicy.hasRoom(for: installedApp.requiredActiveSlots, usedSlots: usedSlots)
             {
                 // Enough active app slots, so no need to deactivate app first.
                 return UICollectionViewDropProposal(operation: .copy, intent: .insertAtDestinationIndexPath)
@@ -2690,7 +2714,7 @@ extension MyAppsViewController: UICollectionViewDropDelegate
                 }
                 
                 let installedApp = self.dataSource.item(at: indexPath)
-                guard installedApp.bundleIdentifier != StoreApp.altstoreAppID else {
+                guard installedApp.bundleIdentifier != StoreApp.altstoreAppID, installedApp.team?.type == .free else {
                     // Can't deactivate AltStore.
                     return UICollectionViewDropProposal(operation: .forbidden, intent: .insertIntoDestinationIndexPath)
                 }

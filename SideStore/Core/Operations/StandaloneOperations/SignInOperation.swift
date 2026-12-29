@@ -89,7 +89,9 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             return authResult
         } catch {
             self.debugLog("[SignInOperation] execute caught error during authentication: \(error). Cleaning up...")
-            if additionalSignIn == nil && !AuthManager.shared.hasStoredPassword &&
+            // A cancelled reconnect has not replaced the original primary.
+            // Its signing key and the other accounts must stay available.
+            if additionalSignIn == nil && !SigningAccounts.configured && !AuthManager.shared.hasStoredPassword &&
                !AuthManager.shared.hasStoredXcodeToken
             {
                 await AuthManager.shared.signOut()
@@ -100,6 +102,11 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     }
     
     private func startAuthentication(reportProgress: @escaping @Sendable (Int64) -> Void) async throws -> SignInResult {
+        // Additional sign-ins already hold this gate. Release it before a
+        // primary login's optional self-reinstall starts its own pipeline.
+        let editsPrimary = additionalSignIn == nil && SigningAccounts.configured
+        if editsPrimary { try SigningOperationGate.shared.beginEditing() }
+        defer { if editsPrimary { SigningOperationGate.shared.endEditing() } }
         let (account, session) = try await self.authenticationLoop()
 
         let stepWeight: Int64 = self.skipDeviceRegistration ? 33 : 25
@@ -114,6 +121,9 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
         // Resolve Team & Save State
         let team = try await self.fetchTeam(for: account, session: session)
         try await self.saveTeamAndAccount(team, makeActive: true)
+        let id = SigningAccountID(accountID: account.identifier, teamID: team.identifier)
+        SigningSessionChecks.shared.reset(id)
+        SigningSessionChecks.shared.session(for: id).record(.connected)
         reportProgress(stepWeight * 2)
 
         let authResult = try await self.provision(
@@ -191,9 +201,24 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     private func addAccount(_ request: AdditionalSignIn, account: ALTAccount,
                             session: ALTAppleAPISession) async throws -> SignInResult {
         let teams = try await ALTAppleAPI.shared.fetchTeams(for: account, session: session)
-        guard let team = teams.first(where: { $0.type == .free }) else {
-            throw SigningAccountError.personalTeamRequired
+            .filter { $0.type != .unknown && !$0.identifier.isEmpty }
+        let selection = try SigningTeamSelection.choose(accountID: account.identifier,
+                                                        teamIDs: teams.map(\.identifier),
+                                                        reconnecting: request.reconnecting)
+        var team: ALTTeam
+        switch selection {
+        case .use(let identifier):
+            guard let match = teams.first(where: { $0.identifier == identifier }) else {
+                throw SigningAccountError.wrongAccount
+            }
+            team = match
+        case .ask:
+            team = try await signInHandler.resolveTeam(teams)
         }
+        guard teams.contains(team), team.account == nil || team.account?.identifier == account.identifier else {
+            throw SigningAccountError.wrongAccount
+        }
+        team.account = account
         let id = SigningAccountID(accountID: account.identifier, teamID: team.identifier)
         let next = try request.directory.adding(id, reconnecting: request.reconnecting)
         let authorization = try PortalAuthorization(session: session)

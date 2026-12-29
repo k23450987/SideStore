@@ -303,6 +303,9 @@ public extension InstalledApp
         self.expirationDate = provisioningProfile.expirationDate
     }
     
+    // UI callers pass objects from the view context. Read their paths on its
+    // queue before handing the actual file I/O to a detached task.
+    @MainActor
     func loadIcon() async throws -> UIImage?
     {
         if self.bundleIdentifier == StoreApp.altstoreAppID,

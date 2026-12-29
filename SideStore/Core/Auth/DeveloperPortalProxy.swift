@@ -24,17 +24,19 @@ public class DeveloperPortalProxy {
         #endif
     }
     
-    private let accountScope: (team: ALTTeam, authorization: PortalAuthorization)?
+    private let accountScope: (team: ALTTeam, authorization: PortalAuthorization, sessionKey: String)?
 
     fileprivate init() { accountScope = nil }
 
-    init(team: ALTTeam, authorization: PortalAuthorization) {
-        accountScope = (team, authorization)
+    init(team: ALTTeam, authorization: PortalAuthorization, generation: UUID = UUID()) {
+        // A reconnect must not join a pending status check from the previous login.
+        let key = SigningAccountID.sessionKey(teamID: team.identifier, generation: generation)
+        accountScope = (team, authorization, key)
     }
     
     private func getSession() async throws -> ALTAppleAPISession {
         if let scope = accountScope {
-            return try await TaskChainCoalescer.shared.coalesce(key: SigningAccountID.sessionKey(teamID: scope.team.identifier)) {
+            return try await TaskChainCoalescer.shared.coalesce(key: scope.sessionKey) {
                 try await scope.authorization.session()
             }
         }

@@ -8,13 +8,14 @@ struct SigningAccountID: Codable, Hashable, Sendable {
     let accountID: String
     let teamID: String
 
-    var sessionKey: String { Self.sessionKey(teamID: teamID) }
-    static func sessionKey(teamID: String) -> String { "additional_session_" + teamID }
+    static func sessionKey(teamID: String, generation: UUID) -> String {
+        "additional_session_\(teamID)_\(generation)"
+    }
     var isValid: Bool { !accountID.isEmpty && !teamID.isEmpty }
 }
 
 enum SigningAccountError: LocalizedError, Equatable {
-    case limit, duplicate, wrongAccount, primaryChanged, personalTeamRequired
+    case limit, duplicate, wrongAccount, primaryChanged, unsupportedTeam
     case missingOwner, reconnect, wrongProfile, changedCertificate, unsupportedOperation
     case busy, inUse, duplicateApp, invalidDirectory, signInRejected
 
@@ -23,10 +24,10 @@ enum SigningAccountError: LocalizedError, Equatable {
         case .limit: return signingText("SideStore supports up to five accounts, including the primary account.")
         case .duplicate: return signingText("This Apple account or team is already configured. Use Sign In Again to reconnect it.")
         case .wrongAccount: return signingText("The Apple account or team does not match the selected account.")
-        case .primaryChanged: return signingText("Sign in with the original primary account and team to use these signing accounts.")
-        case .personalTeamRequired: return signingText("Additional accounts require a free personal team.")
-        case .missingOwner: return signingText("Cannot identify the original signing account. Check the app’s team in Settings → Signing Accounts.")
-        case .reconnect: return signingText("Reconnect this app’s signing account in Settings → Signing Accounts.")
+        case .primaryChanged: return signingText("Sign in with the original primary account and team to refresh SideStore and its apps.")
+        case .unsupportedTeam: return signingText("Select a personal, individual or organization team with access to developer services.")
+        case .missingOwner: return signingText("Cannot identify the original signing account. Check the app’s team in Settings.")
+        case .reconnect: return signingText("Reconnect this app’s signing account in Settings.")
         case .wrongProfile: return signingText("The profile does not match the app, team or signing certificate.")
         case .changedCertificate: return signingText("The original certificate is unavailable. Re-sign this app with its original account before refreshing.")
         case .unsupportedOperation: return signingText("This operation is unavailable for apps signed by additional accounts.")
@@ -36,6 +37,79 @@ enum SigningAccountError: LocalizedError, Equatable {
         case .invalidDirectory: return signingText("Cannot read the signing account list. No signing account was changed.")
         case .signInRejected: return signingText("Apple rejected sign-in (-20970). Your existing accounts are unchanged. Avoid repeated attempts and keep your primary account signed in.")
         }
+    }
+}
+
+/// A reconnect must never silently choose another team from the same Apple account.
+enum SigningTeamSelection: Equatable {
+    case use(String)
+    case ask
+
+    static func choose(accountID: String, teamIDs: [String], reconnecting: SigningAccountID?) throws -> Self {
+        if let original = reconnecting {
+            guard original.accountID == accountID, teamIDs.contains(original.teamID) else {
+                throw SigningAccountError.wrongAccount
+            }
+            return .use(original.teamID)
+        }
+        guard let first = teamIDs.first else { throw SigningAccountError.unsupportedTeam }
+        return teamIDs.count == 1 ? .use(first) : .ask
+    }
+}
+
+enum SigningSessionStatus: Equatable, Sendable {
+    case unchecked, connected, verificationFailed, signInRequired, signedOut
+
+    var canAttempt: Bool { self != .signedOut && self != .signInRequired }
+}
+
+/// Each login gets a fresh object. A late response from a previous session
+/// can only update its old object, even when the team ID has not changed.
+final class SigningSessionCheck: @unchecked Sendable {
+    let generation = UUID()
+    private let lock = NSLock()
+    private var result: SigningSessionStatus = .unchecked
+    private var checkedAt: TimeInterval = 0
+
+    var status: SigningSessionStatus { lock.withLock { result } }
+
+    func needsCheck(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lock.withLock {
+            switch result {
+            case .unchecked: return true
+            case .connected: return now - checkedAt >= 300
+            case .verificationFailed: return now - checkedAt >= 30
+            case .signInRequired, .signedOut: return false
+            }
+        }
+    }
+
+    func record(_ status: SigningSessionStatus, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.withLock {
+            // Multiple apps may be finishing in a different order on the same team.
+            guard result.canAttempt || status == .signedOut else { return }
+            result = status
+            checkedAt = now
+        }
+    }
+}
+
+final class SigningSessionChecks: @unchecked Sendable {
+    static let shared = SigningSessionChecks()
+    private let lock = NSLock()
+    private var entries = [SigningAccountID: SigningSessionCheck]()
+
+    func session(for id: SigningAccountID) -> SigningSessionCheck {
+        lock.withLock {
+            if let existing = entries[id] { return existing }
+            let check = SigningSessionCheck()
+            entries[id] = check
+            return check
+        }
+    }
+
+    func reset(_ id: SigningAccountID) {
+        lock.withLock { entries.removeValue(forKey: id)?.record(.signedOut) }
     }
 }
 

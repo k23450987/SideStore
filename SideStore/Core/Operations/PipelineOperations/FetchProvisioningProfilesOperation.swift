@@ -224,11 +224,10 @@ private extension FetchProvisioningProfilesOperation{
             self.debugLog("[FetchProvisioningProfiles] Found existing App ID on portal: \(appID.bundleIdentifier)")
             return appID
         } else {
-            let requiredAppIDs = 1 + targetAppBundle.appExtensions.count
-            let availableAppIDs = max(0, Team.maximumFreeAppIDs - appIDs.count)
-            self.verboseLog("[FetchProvisioningProfiles] App ID not found on portal for '\(bundleIdentifier)'. Required: \(requiredAppIDs), Available: \(availableAppIDs) (teamType: \(team.type))")
-            
-            let sortedExpirationDates = appIDs.compactMap { $0.expirationDate }.sorted(by: { $0 < $1 })
+            if team.type == .free {
+                let availableAppIDs = max(0, Team.maximumFreeAppIDs - appIDs.count)
+                self.verboseLog("[FetchProvisioningProfiles] Free App IDs available: \(availableAppIDs)")
+            }
             
             let appIDName = self.sanitizeAppIDName(name: name, bundleIdentifier: bundleIdentifier)
             

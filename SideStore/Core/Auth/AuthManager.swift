@@ -61,8 +61,10 @@ public final class AuthManager: @unchecked Sendable {
         keepAnisetteHeaders: Bool = true,
         keepSideSignHeaders: Bool = true
     ) async {
+        // Primary logout (including failed sign-in cleanup) never clears other
+        // accounts. Only the explicit Sign Out All Accounts action does that.
         if let directory = try? SigningAccounts.savedDirectory() {
-            for id in directory.additional { try? SigningVault.disconnect(id) }
+            SigningSessionChecks.shared.reset(directory.primary)
         }
         if !keepCertificate {
             debugLog("[AuthManager] Clearing signing certificate in cert manager and keychain.")
@@ -95,23 +97,18 @@ public final class AuthManager: @unchecked Sendable {
     
     @discardableResult
     public func getAuthenticatedSession() async throws -> ALTAppleAPISession {
-        return try await TaskChainCoalescer.shared.coalesce(key: "apple_auth_session") {
-            guard let adsid = self.adsid,                           // directory services id
-                  let xcodeToken = self.xcodeToken else             // xcode token
-            {
-                debugLog("[AuthManager] No stored tokens found.")
-                throw OperationError.notAuthenticated
-            }
-            let anisetteData = try await AnisetteProvider.fetch()   // one time pass
-            let xcodeVersion = await AnisetteConfigManager.shared.resolvedXcodeVersion()
-            
-            return ALTAppleAPISession(
-                dsid: adsid,
-                authToken: xcodeToken,
-                anisetteData: anisetteData,
-                xcodeVersion: xcodeVersion
-            )
+        guard let adsid = self.adsid, let xcodeToken = self.xcodeToken else {
+            debugLog("[AuthManager] No stored tokens found.")
+            throw OperationError.notAuthenticated
         }
+        // Share only the device data. A new login can start while an old
+        // request is waiting for it, including when the team ID is unchanged.
+        let anisetteData = try await TaskChainCoalescer.shared.coalesce(key: "primary_anisette_data") {
+            try await AnisetteProvider.fetch()
+        }
+        let xcodeVersion = await AnisetteConfigManager.shared.resolvedXcodeVersion()
+        return ALTAppleAPISession(dsid: adsid, authToken: xcodeToken,
+                                  anisetteData: anisetteData, xcodeVersion: xcodeVersion)
     }
 
     public func getAuthenticatedTeam() async throws -> ALTTeam {

@@ -168,17 +168,7 @@ final class SelectProfileViewController: UITableViewController {
             return
         }
 
-        let nav = UINavigationController(rootViewController: self)
-        #if !os(tvOS)
-        nav.modalPresentationStyle = .pageSheet
-        if let sheet = nav.sheetPresentationController {
-            sheet.detents = [.medium(), .large()]
-            sheet.prefersGrabberVisible = true
-        }
-        #else
-        nav.modalPresentationStyle = .fullScreen
-        #endif
-        presentingViewController.present(nav, animated: true)
+        presentSettingsSheet(from: presentingViewController)
     }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {

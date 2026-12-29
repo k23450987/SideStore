@@ -119,13 +119,26 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
         if let previous, let match = available.first(where: { $0.serialNumber == previous.serialNumber }) {
             return ALTCertificate(x509: match, privateKey: previous.privateKey)
         }
-        // Reuse an explicitly imported P12 only when Apple lists that exact
-        // certificate on this team. Never activate it for the primary account.
+        // Paid teams can also list distribution and Mac certificates. Those
+        // keys cannot be used for an iOS development profile.
         for certificate in available {
+            if team.type != .free {
+                let rawType = certificate.certificateType?.replacingOccurrences(of: "_", with: "-")
+                let type = rawType.flatMap { CertificateType(argument: $0) }
+                    ?? CertificateType(argument: String(certificate.name.prefix { $0 != ":" }))
+                guard certificate.expiryDate > Date(), type == .development || type == .iosDevelopment else {
+                    continue
+                }
+            }
             if let imported = CertificateManager.shared.getLocalCertificate(serialNumber: certificate.serialNumber),
                imported.serialNumber == certificate.serialNumber {
                 return ALTCertificate(x509: certificate, privateKey: imported.privateKey)
             }
+        }
+        // A paid team may have other developers' certificates. Request a new
+        // development certificate without offering to revoke the team's keys.
+        if team.type == .individual || team.type == .organization {
+            return try await requestCertificate(for: team, portal: portal)
         }
         return try await replaceCertificate(portalCertificates: available, for: team, portal: portal)
     }

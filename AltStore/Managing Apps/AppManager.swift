@@ -144,7 +144,7 @@ final class AppManager: ObservableObject, @unchecked Sendable
 
 
     func appsToDeactivate(for installedApp: InstalledApp) -> [InstalledApp]? {
-        let policy = UserDefaults.standard.activeAppPolicy
+        let policy = installedApp.signingAppPolicy
         guard policy.limit != nil else { return nil }
 
         let activeApps = InstalledApp.fetchActiveApps(in: DatabaseManager.shared.viewContext)

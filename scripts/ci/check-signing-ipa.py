@@ -25,7 +25,8 @@ with zipfile.ZipFile(sys.argv[1]) as ipa:
     assert model['NSManagedObjectModel_VersionChecksums'][version] == 'rv6lYMyqaWxhoR4zN+vGQuMqbP46ZOPPGybJ9zBSncg='
     assert {'Account', 'Team', 'InstalledApp'}.issubset(model['NSManagedObjectModel_VersionHashes'][version])
     executable = ipa.read(root + info['CFBundleExecutable'])
-    for name in (b'toggleDisableAppLimit:', b'SigningAccountRow', b'SideStore.SigningAccounts.v1',
+    for name in (b'toggleDisableAppLimit:', b'SigningAccountRow', b'SigningAccountDetailsViewController',
+                 b'SideStore.SigningAccounts.v1',
                  b'X-Apple-Client-App-Name', b'X-Apple-I-Client-Bundle-Id'):
         assert name in executable, name
     # Localizations in the main bundle also affect the language iOS selects for system controls.
@@ -37,6 +38,8 @@ with zipfile.ZipFile(sys.argv[1]) as ipa:
     strings = plist('en.lproj/SigningAccounts.strings')
     assert b'showSigningAccounts' not in executable
     assert {'Signing Accounts', 'Add Apple Account', 'Choose Signing Account', 'View App IDs',
+            'Login Primary', 'Primary Account', 'Additional Accounts', 'Additional Account',
+            'Connected', 'Verification Failed', 'Sign In Required', 'Sign Out All Accounts',
             'Sign In Again'} <= strings.keys()
     assert 'Use SideStore Identity' not in strings and b'Use SideStore Identity' not in executable
     assert any('(-20970)' in message and 'Avoid repeated attempts' in message for message in strings.values())

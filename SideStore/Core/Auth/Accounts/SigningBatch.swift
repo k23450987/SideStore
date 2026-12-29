@@ -9,6 +9,7 @@ struct AppSigner {
     let portal: DeveloperPortalProxy
     let certificate: ALTCertificate?
     let additionalID: SigningAccountID?
+    var session: SigningSessionCheck? = nil
     var isAdditional: Bool { additionalID != nil }
     let cache = SigningPortalCache()
 }
@@ -22,19 +23,28 @@ struct SigningAssignment {
 actor SigningBatch {
     private let primary: AppSigner
     private let directory: SigningDirectory?
+    private let accounts: [SigningAccountID: SigningAccountInfo]
     private var additional = SigningResourceCache<AppSigner>()
 
     init() async throws {
-        let team = try await AuthManager.shared.getAuthenticatedTeam()
-        primary = AppSigner(team: team, portal: .shared,
-                            certificate: CertificateManager.shared.activeCertificate?.certificate,
-                            additionalID: nil)
         if SigningAccounts.configured {
             let directory = try await SigningAccounts.currentDirectory()
-            guard directory.primary.teamID == team.identifier else { throw SigningAccountError.primaryChanged }
+            let snapshot = try await SigningAccounts.accounts(in: directory, includeApps: false)
+            guard let owner = snapshot.first, owner.id == directory.primary else {
+                throw SigningAccountError.primaryChanged
+            }
             self.directory = directory
+            self.accounts = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.id, $0) })
+            // Keep a placeholder for downloads and deletions that require no credentials.
+            primary = AppSigner(team: owner.team, portal: .shared,
+                                certificate: owner.connected ? CertificateManager.shared.activeCertificate?.certificate : nil,
+                                additionalID: nil, session: owner.session)
         } else {
             directory = nil
+            accounts = [:]
+            primary = AppSigner(team: try await AuthManager.shared.getAuthenticatedTeam(), portal: .shared,
+                                certificate: CertificateManager.shared.activeCertificate?.certificate,
+                                additionalID: nil)
         }
     }
 
@@ -57,6 +67,7 @@ actor SigningBatch {
 
         let bundleID = operation.bundleIdentifier
         if bundleID.isAltStoreAppID || (operation.app as? ALTApplication)?.isAltStoreApp == true {
+            guard accounts[directory.primary]?.connected == true else { throw SigningAccountError.reconnect }
             return usePrimary
         }
 
@@ -90,6 +101,8 @@ actor SigningBatch {
             id = try await handler.chooseSigningAccount(for: bundleID, accounts: accounts)
         }
         try Task.checkCancellation()
+        guard let account = accounts[id] else { throw SigningAccountError.wrongAccount }
+        guard let session = account.session, account.connected else { throw SigningAccountError.reconnect }
         if id == directory.primary { return usePrimary }
         guard directory.additional.contains(id) else { throw SigningAccountError.wrongAccount }
         switch operation {
@@ -105,9 +118,11 @@ actor SigningBatch {
             guard let record = try SigningVault.load(id), let authorization = record.authorization else {
                 throw SigningAccountError.reconnect
             }
-            let team = ALTTeam(identifier: id.teamID, name: id.teamID, type: .free)
-            return AppSigner(team: team, portal: DeveloperPortalProxy(team: team, authorization: authorization),
-                             certificate: try record.signingCertificate(), additionalID: id)
+            let team = account.team
+            guard team.type != .unknown else { throw SigningAccountError.unsupportedTeam }
+            let portal = DeveloperPortalProxy(team: team, authorization: authorization, generation: session.generation)
+            return AppSigner(team: team, portal: portal, certificate: try record.signingCertificate(),
+                             additionalID: id, session: session)
         }
         return SigningAssignment(signer: signer, existingBundleID: existing?.1)
     }

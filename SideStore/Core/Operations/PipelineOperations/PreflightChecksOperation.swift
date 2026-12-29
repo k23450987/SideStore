@@ -30,8 +30,14 @@ final class PreflightChecksOperation: BasePipelineOperation<StandaloneOperationC
         try await super.executePreconditionCheck(parentProgress: parentProgress)
         self.setProgress(10)
 
-        let currentTeam = try await AuthManager.shared.getAuthenticatedTeam()
-        let currentTeamID = currentTeam.identifier
+        // Only the original team can sign SideStore. A signed-out primary
+        // must not prevent a separate account's refresh from starting.
+        let currentTeamID: String
+        if let directory = try SigningAccounts.savedDirectory() {
+            currentTeamID = directory.primary.teamID
+        } else {
+            currentTeamID = try await AuthManager.shared.getAuthenticatedTeam().identifier
+        }
 
         let startProgress = self.progress.completedUnitCount
         let endProgress: Int64 = 90

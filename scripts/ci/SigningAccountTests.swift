@@ -39,6 +39,7 @@ struct SigningAccountTests {
         let restored = try JSONDecoder().decode(SigningDirectory.self, from: bytes)
         try restored.validate()
         precondition(restored == directory)
+        try exerciseTeamSelectionAndStatus(restored)
         try exerciseAppIDs(restored)
         let corrupt = SigningDirectory(primary: ids[0], additional: [ids[0]])
         expect(.invalidDirectory) { try corrupt.validate() }
@@ -111,6 +112,47 @@ struct SigningAccountTests {
         print("Signing accounts passed: 5-account cap, reconnect, ownership, legacy data, profile checks, mixed cellular batches and isolated sessions")
     }
 
+    static func exerciseTeamSelectionAndStatus(_ directory: SigningDirectory) throws {
+        let owner = directory.additional[0]
+        func choose(_ ids: [String], reconnect: SigningAccountID? = nil) throws -> SigningTeamSelection {
+            try SigningTeamSelection.choose(accountID: owner.accountID, teamIDs: ids, reconnecting: reconnect)
+        }
+        let only = try choose(["paid"])
+        let multiple = try choose(["free", "organization"])
+        let pinned = try choose(["other", owner.teamID], reconnect: owner)
+        precondition(only == .use("paid") && multiple == .ask && pinned == .use(owner.teamID))
+        expect(.unsupportedTeam) { try choose([]) }
+        expect(.wrongAccount) { try choose(["other"], reconnect: owner) }
+        expect(.wrongAccount) { try choose([directory.primary.teamID], reconnect: directory.primary) }
+
+        let registry = SigningSessionChecks()
+        for id in directory.accounts {
+            let check = registry.session(for: id)
+            precondition(check.needsCheck(now: 0) && check.status == .unchecked)
+            check.record(.connected, now: 1)
+            precondition(!check.needsCheck(now: 300) && check.needsCheck(now: 301))
+        }
+        let original = registry.session(for: directory.primary)
+        registry.reset(directory.primary)
+        original.record(.connected)
+        precondition(original.status == .signedOut && !original.status.canAttempt)
+        precondition(directory.additional.allSatisfy { registry.session(for: $0).status == .connected })
+        let expired = registry.session(for: owner)
+        expired.record(.verificationFailed, now: 310)
+        precondition(expired.status.canAttempt && !expired.needsCheck(now: 339) && expired.needsCheck(now: 340))
+        expired.record(.connected)
+        precondition(expired.status == .connected)
+        expired.record(.signInRequired)
+        expired.record(.connected)
+        precondition(!expired.status.canAttempt && !expired.needsCheck())
+        registry.reset(owner)
+        let replacement = registry.session(for: owner)
+        replacement.record(.connected)
+        expired.record(.signInRequired)
+        precondition(replacement.generation != expired.generation && replacement.status == .connected)
+        print("Team selection, sign-out isolation, expiration, transient failures and stale requests passed.")
+    }
+
     static func exerciseAppIDs(_ directory: SigningDirectory) throws {
         let owners = try directory.appIDOwners(selected: nil)
         precondition(owners.count == 5 && owners == directory.accounts)
@@ -172,15 +214,20 @@ struct SigningAccountTests {
     }
 
     static func exerciseSessions(_ ids: [SigningAccountID]) async throws {
+        // Two simultaneous logins to the same team must not share their result.
+        let sessions = (ids + ids).map { ($0, UUID()) }
+        let keys = sessions.map { SigningAccountID.sessionKey(teamID: $0.0.teamID, generation: $0.1) }
+        precondition(Set(keys).count == sessions.count)
         try await withThrowingTaskGroup(of: (String, String).self) { group in
             for _ in 0..<40 {
-                for id in ids {
+                for (id, generation) in sessions {
                     group.addTask {
-                        let team = try await TaskChainCoalescer.shared.coalesce(key: id.sessionKey) {
+                        let key = SigningAccountID.sessionKey(teamID: id.teamID, generation: generation)
+                        let value = try await TaskChainCoalescer.shared.coalesce(key: key) {
                             await Task.yield()
-                            return id.teamID
+                            return generation.uuidString
                         }
-                        return (team, id.teamID)
+                        return (value, generation.uuidString)
                     }
                 }
             }

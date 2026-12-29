@@ -354,9 +354,15 @@ final class PipelineHandler: PipelineExecutionHandler,
         return try await withCheckedThrowingContinuation { continuation in
             let alert = UIAlertController(title: signingText("Choose Signing Account"), message: bundleID, preferredStyle: .alert)
             for account in accounts {
-                let suffix = account.isPrimary ? " · " + signingText("Primary") :
-                    (account.connected ? "" : " · " + signingText("Signed Out"))
-                let action = UIAlertAction(title: account.email + suffix, style: .default) { _ in
+                var labels = [account.email]
+                if account.isPrimary { labels.append(signingText("Primary")) }
+                if account.team.type == .individual || account.team.type == .organization {
+                    labels.append(account.team.type.localizedDescription)
+                }
+                if !account.connected {
+                    labels.append(account.status == .signInRequired ? signingText("Sign In Required") : signingText("Signed Out"))
+                }
+                let action = UIAlertAction(title: labels.joined(separator: " · "), style: .default) { _ in
                     continuation.resume(returning: account.id)
                 }
                 action.isEnabled = account.connected

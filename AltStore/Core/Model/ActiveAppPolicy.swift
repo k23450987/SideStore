@@ -11,6 +11,12 @@ struct ActiveAppPolicy {
         return accountLimit == 10 ? Self.freeAccountLimit : accountLimit
     }
 
+    // A free primary can own apps alongside paid teams and vice versa.
+    // The user's override still applies across the entire device.
+    func forSigningTeam(free: Bool, enforcesFreeLimit: Bool) -> Self {
+        Self(accountLimit: free && enforcesFreeLimit ? Self.freeAccountLimit : nil, ignoresLimit: ignoresLimit)
+    }
+
     func hasRoom(for requiredSlots: Int, usedSlots: Int) -> Bool {
         guard let limit else { return true }
         return requiredSlots <= max(limit - usedSlots, 0)

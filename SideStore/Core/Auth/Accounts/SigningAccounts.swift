@@ -54,30 +54,86 @@ enum SigningVault {
     }
 
     static func disconnect(_ id: SigningAccountID) throws {
-        guard var record = try load(id) else { return }
-        record.authorization = nil
-        try save(record)
+        if var record = try load(id) {
+            record.authorization = nil
+            try save(record)
+        }
+        SigningSessionChecks.shared.reset(id)
     }
 
     static func remove(_ id: SigningAccountID) throws {
         try storage.remove(id.teamID)
+        SigningSessionChecks.shared.reset(id)
     }
 
     static func clear() throws { try storage.removeAll() }
+}
+
+struct SigningAccountApp: Sendable {
+    let objectID: NSManagedObjectID
+    let name: String
+    let expiration: Date
 }
 
 struct SigningAccountInfo: Sendable {
     let id: SigningAccountID
     let team: ALTTeam
     let email: String
-    let apps: [String]
-    let connected: Bool
+    let apps: [SigningAccountApp]
+    let session: SigningSessionCheck?
     let isPrimary: Bool
+
+    var status: SigningSessionStatus { session?.status ?? .signedOut }
+    var connected: Bool { status.canAttempt }
+
+    func verifyIfNeeded() async {
+        guard let session, session.needsCheck(), !Task.isCancelled else { return }
+        do {
+            let portal: DeveloperPortalProxy
+            if isPrimary {
+                portal = .shared
+            } else {
+                guard let authorization = try SigningVault.load(id)?.authorization else {
+                    session.record(.signedOut)
+                    return
+                }
+                portal = DeveloperPortalProxy(team: team, authorization: authorization, generation: session.generation)
+            }
+            _ = try await SigningAccounts.fetchCertificates(team: team, portal: portal, session: session)
+        } catch {
+            session.recordFailure(error)
+        }
+    }
+}
+
+extension SigningSessionCheck {
+    /// Only explicit authorization failures warrant a new interactive login.
+    /// A network error must never erase a user's sign-in or certificate.
+    func recordFailure(_ error: Error, checking: Bool = true) {
+        if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
+        switch error {
+        case DeveloperPortalError.incorrectCredentials, DeveloperPortalError.requiresTwoFactorAuthentication,
+             DeveloperPortalError.accountRepairRequired, OperationError.notAuthenticated:
+            record(.signInRequired)
+        case SideSign.ServerError.underlyingError(let code, _) where [401, 1100, -22406].contains(code):
+            record(.signInRequired)
+        default:
+            if checking { record(.verificationFailed) }
+        }
+    }
 }
 
 struct AdditionalSignIn {
     let directory: SigningDirectory
     let reconnecting: SigningAccountID?
+}
+
+extension InstalledApp {
+    var signingAppPolicy: ActiveAppPolicy {
+        let policy = UserDefaults.standard.activeAppPolicy
+        guard SigningAccounts.configured, let type = team?.type, type != .unknown else { return policy }
+        return policy.forSigningTeam(free: type == .free, enforcesFreeLimit: ProcessInfo.processInfo.sparseRestorePatched)
+    }
 }
 
 extension SigningDirectory {
@@ -108,19 +164,43 @@ enum SigningAccounts {
     }
 
     static func currentDirectory() async throws -> SigningDirectory {
-        let primary = try await DatabaseManager.shared.persistentContainer.performBackgroundTask { context -> SigningAccountID in
-            guard let team = DatabaseManager.shared.activeTeam(in: context),
-                  let account = team.account, account.isActiveAccount else { throw OperationError.notAuthenticated }
+        let stored = try savedDirectory()
+        let primary = try await DatabaseManager.shared.persistentContainer.performBackgroundTask { context -> SigningAccountID? in
+            guard let team = DatabaseManager.shared.activeTeam(in: context) else { return nil }
+            guard let account = team.account, account.isActiveAccount else { throw OperationError.notAuthenticated }
             return SigningAccountID(accountID: account.identifier, teamID: team.identifier)
         }
-        let directory = try savedDirectory() ?? SigningDirectory(primary: primary)
-        guard directory.primary == primary else { throw SigningAccountError.primaryChanged }
+        // A signed-out primary still owns SideStore. Don't promote another team.
+        if let stored {
+            guard primary == nil || stored.primary == primary else { throw SigningAccountError.primaryChanged }
+            return stored
+        }
+        guard let primary else { throw OperationError.notAuthenticated }
+        let directory = SigningDirectory(primary: primary)
         try directory.validate()
         return directory
     }
 
+    /// Settings and refresh can share an in-flight read. Never serve cached
+    /// certificates to the actual certificate verification step.
+    static func fetchCertificates(team: ALTTeam, portal: DeveloperPortalProxy,
+                                  session: SigningSessionCheck?) async throws -> [ALTX509Certificate] {
+        let generation = session?.generation.uuidString ?? "primary"
+        do {
+            let result = try await TaskChainCoalescer.shared.coalesce(key: "verify_certificates_\(team.identifier)_\(generation)") {
+                try await portal.fetchCertificates(team: team)
+            }
+            session?.record(.connected)
+            return result
+        } catch {
+            session?.recordFailure(error)
+            if session?.status == .signInRequired { throw SigningAccountError.reconnect }
+            throw error
+        }
+    }
+
     /// Old account exports contain an email address, not a stable team ID.
-    /// Reject a different account before the legacy importer signs everyone out.
+    /// Reject a different account before the legacy importer signs the primary out.
     static func validatePrimaryImport(email: String) async throws {
         guard let directory = try savedDirectory() else { return }
         try await DatabaseManager.shared.persistentContainer.performBackgroundTask { context in
@@ -133,15 +213,17 @@ enum SigningAccounts {
         }
     }
 
-    static func accounts(in directory: SigningDirectory) async throws -> [SigningAccountInfo] {
+    static func accounts(in directory: SigningDirectory, includeApps: Bool = true) async throws -> [SigningAccountInfo] {
         try await DatabaseManager.shared.persistentContainer.performBackgroundTask { context in
             // The account list and removal guard must recognize the same
             // older installations that a refresh would route to this team.
-            let installed: [InstalledApp] = try context.fetch(InstalledApp.fetchRequest())
-            var names = [SigningAccountID: [String]]()
+            let installed: [InstalledApp] = includeApps ? try context.fetch(InstalledApp.fetchRequest()) : []
+            var apps = [SigningAccountID: [SigningAccountApp]]()
             for app in installed {
                 if let owner = try? directory.owner(of: app) {
-                    names[owner, default: []].append(app.name)
+                    apps[owner, default: []].append(SigningAccountApp(
+                        objectID: app.objectID, name: app.name, expiration: app.expirationDate
+                    ))
                 }
             }
             return try directory.accounts.map { id in
@@ -151,14 +233,19 @@ enum SigningAccounts {
                 guard team?.account?.identifier == id.accountID || team == nil else {
                     throw SigningAccountError.wrongAccount
                 }
-                let connected = primary ? AuthManager.shared.isAuthenticated :
-                    (try? SigningVault.load(id)?.authorization) != nil
+                let signedIn = primary
+                    ? team?.isActiveTeam == true && team?.account?.isActiveAccount == true && AuthManager.shared.isAuthenticated
+                    : (try? SigningVault.load(id)?.authorization) != nil
                 return SigningAccountInfo(
                     id: id,
                     team: ALTTeam(identifier: id.teamID, name: team?.name ?? id.teamID, type: team?.type ?? .unknown),
                     email: team?.account?.appleID ?? id.teamID,
-                    apps: names[id, default: []].sorted(),
-                    connected: connected && team != nil, isPrimary: primary
+                    apps: apps[id, default: []].sorted {
+                        if $0.expiration != $1.expiration { return $0.expiration < $1.expiration }
+                        return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+                    },
+                    session: signedIn && team != nil ? SigningSessionChecks.shared.session(for: id) : nil,
+                    isPrimary: primary
                 )
             }
         }
@@ -168,6 +255,24 @@ enum SigningAccounts {
         let data = try JSONEncoder().encode(directory)
         try SigningVault.save(record)
         UserDefaults.standard.set(data, forKey: directoryKey)
+        SigningSessionChecks.shared.reset(record.owner)
+        SigningSessionChecks.shared.session(for: record.owner).record(.connected)
+    }
+
+    static func signOutPrimary(in directory: SigningDirectory, includingAdditional: Bool) async throws {
+        try SigningOperationGate.shared.beginEditing()
+        defer { SigningOperationGate.shared.endEditing() }
+        guard try await currentDirectory() == directory else { throw SigningAccountError.wrongAccount }
+        var firstError: Error?
+        if includingAdditional {
+            for id in directory.additional {
+                do { try SigningVault.disconnect(id) }
+                catch { if firstError == nil { firstError = error } }
+            }
+        }
+        // Preserve the signing key and shared device data for future refreshes.
+        await AuthManager.shared.signOut(keepCertificate: true)
+        if let firstError { throw firstError }
     }
 
     static func disconnect(_ id: SigningAccountID, remove: Bool) async throws {

@@ -6,6 +6,8 @@ import Foundation
 @main
 struct SigningDatabaseTests {
     static let ids = (0..<5).map { SigningAccountID(accountID: "account\($0)", teamID: "TEAM\($0)") }
+    // SideSign TeamType raw values for free, individual and organization.
+    static let teamTypes: [Int16] = [3, 2, 1, 3, 2]
 
     static func main() throws {
         let arguments = CommandLine.arguments
@@ -56,8 +58,16 @@ struct SigningDatabaseTests {
             let data = try JSONEncoder().encode(directory)
             let restored = try JSONDecoder().decode(SigningDirectory.self, from: data)
             try restored.validate()
+            try open { context in
+                try verify(context, directory: restored)
+                try setPrimaryActive(false, in: context)
+            }
+            try open { context in
+                try verify(context, directory: restored, primaryActive: false)
+                try setPrimaryActive(true, in: context)
+            }
             try open { try verify($0, directory: restored) }
-            print("Reopened the store with the IPA model. Original primary, legacy apps and four additional teams passed.")
+            print("Reopened mixed teams with the IPA model. Ownership survived primary sign-out and reconnect.")
         default:
             fatalError("Expected seed or upgrade")
         }
@@ -69,6 +79,7 @@ struct SigningDatabaseTests {
         account.setValuesForKeys(["identifier": id.accountID, "appleID": id.accountID, "firstName": "Test", "lastName": "User"])
         let team = NSEntityDescription.insertNewObject(forEntityName: "Team", into: context)
         team.setValuesForKeys(["identifier": id.teamID, "name": id.teamID])
+        team.setValue(teamTypes[index], forKey: "type")
         team.setValue(account, forKey: "account")
         if index == 0 {
             account.setValue(true, forKey: "isActiveAccount")
@@ -87,12 +98,24 @@ struct SigningDatabaseTests {
         app.setValue(team, forKey: "team")
     }
 
-    static func verify(_ context: NSManagedObjectContext, directory: SigningDirectory) throws {
+    static func setPrimaryActive(_ active: Bool, in context: NSManagedObjectContext) throws {
+        let request = NSFetchRequest<NSManagedObject>(entityName: "Team")
+        request.predicate = NSPredicate(format: "identifier == %@", ids[0].teamID)
+        let primary = try context.fetch(request)[0]
+        primary.setValue(active, forKey: "isActiveTeam")
+        primary.setValue(active, forKeyPath: "account.isActiveAccount")
+    }
+
+    static func verify(_ context: NSManagedObjectContext, directory: SigningDirectory, primaryActive: Bool = true) throws {
         for (entity, flag, expected) in [("Account", "isActiveAccount", ids[0].accountID), ("Team", "isActiveTeam", ids[0].teamID)] {
             let rows = try context.fetch(NSFetchRequest<NSManagedObject>(entityName: entity))
             precondition(rows.count == directory.accounts.count)
             let active = rows.filter { $0.value(forKey: flag) as? Bool == true }
-            precondition(active.count == 1 && active[0].value(forKey: "identifier") as? String == expected)
+            if primaryActive {
+                precondition(active.count == 1 && active[0].value(forKey: "identifier") as? String == expected)
+            } else {
+                precondition(active.isEmpty)
+            }
         }
         let apps = try context.fetch(NSFetchRequest<NSManagedObject>(entityName: "InstalledApp"))
         precondition(apps.count == directory.accounts.count + 2)
@@ -106,6 +129,9 @@ struct SigningDatabaseTests {
                                             legacyProfileTeam: nil,
                                             resignedID: app.value(forKey: "resignedBundleIdentifier") as! String)
             let expected = bundleID.hasPrefix("app") ? Int(bundleID.dropFirst(3))! : 0
+            if let team {
+                precondition((team.value(forKey: "type") as? NSNumber)?.int16Value == teamTypes[expected])
+            }
             precondition(owner == ids[expected] && app.value(forKey: "isActive") as? Bool == true)
         }
     }

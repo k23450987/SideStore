@@ -122,9 +122,15 @@ final class PipelineExecutor: @unchecked Sendable {
             case .fetchProvisioningProfiles:
                 loggerType = FetchProvisioningProfilesOperation.self
                 let step = try FetchProvisioningProfilesOperation(context: context)
-                let profiles = try await step.execute(parentProgress: progress)
-                context.provisioningProfiles = profiles
-                result = profiles
+                do {
+                    let profiles = try await step.execute(parentProgress: progress)
+                    context.provisioningProfiles = profiles
+                    result = profiles
+                } catch {
+                    context.signer.session?.recordFailure(error, checking: false)
+                    if context.signer.session?.status == .signInRequired { throw SigningAccountError.reconnect }
+                    throw error
+                }
                 return nil
                 
             case .prepareAppExtensionBundleIDs:

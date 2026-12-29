@@ -25,6 +25,18 @@ enum SigningAppIDLoader {
               account.isPrimary == (directory.primary == account.id) else { throw SigningAccountError.wrongAccount }
         guard account.connected else { throw SigningAccountError.reconnect }
         try Task.checkCancellation()
+        do {
+            let entries = try await fetchEntries(for: account)
+            account.session?.record(.connected)
+            return entries
+        } catch {
+            account.session?.recordFailure(error)
+            if account.status == .signInRequired { throw SigningAccountError.reconnect }
+            throw error
+        }
+    }
+
+    private static func fetchEntries(for account: SigningAccountInfo) async throws -> [Entry] {
         if account.isPrimary {
             // Keep the existing primary cache and My Apps quota up to date.
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -33,12 +45,13 @@ enum SigningAppIDLoader {
             return try await cachedPrimary(account.id)
         }
 
-        guard let authorization = try SigningVault.load(account.id)?.authorization else {
+        guard let session = account.session, let authorization = try SigningVault.load(account.id)?.authorization else {
             throw SigningAccountError.reconnect
         }
         let team = account.team
-        let values = try await TaskChainCoalescer.shared.coalesce(key: "fetch_app_ids_\(team.identifier)") {
-            let portal = DeveloperPortalProxy(team: team, authorization: authorization)
+        let key = "fetch_app_ids_\(team.identifier)_\(session.generation)"
+        let values = try await TaskChainCoalescer.shared.coalesce(key: key) {
+            let portal = DeveloperPortalProxy(team: team, authorization: authorization, generation: session.generation)
             return try await portal.fetchAppIDs(team: team)
         }
         return values.map {
