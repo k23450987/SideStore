@@ -19,6 +19,7 @@ on:
 
 permissions:
   contents: read
+  actions: write # Remove superseded personal build caches after a successful save.
 
 concurrency:
   group: personal-ipa
@@ -29,6 +30,8 @@ jobs:
     name: Run regression tests and build SideStore.ipa
     runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 45
+    env:
+      XCODE_CACHE_PATH: ~/Library/Developer/Xcode/DerivedData/PersonalSideStore
     steps:
       - uses: actions/checkout@v4
         with:
@@ -111,15 +114,23 @@ jobs:
       - name: Identify Xcode and pinned dependencies
         id: toolchain
         run: |
-          echo "xcode=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
-          echo "submodules=$(git ls-files -s Dependencies/SideSign Dependencies/minimuxer | shasum -a 256 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          xcode=$(xcodebuild -version | awk '/Build version/ {print $3}')
+          dependencies=$(git ls-files -s Dependencies/SideSign Dependencies/minimuxer \
+            AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved | shasum -a 256 | cut -d' ' -f1)
+          echo "prefix=personal-v2-${RUNNER_ARCH}-$xcode-$dependencies-" >> "$GITHUB_OUTPUT"
+          if command -v gtar >/dev/null; then
+            echo "sparse=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::GNU tar is unavailable. Skipping the sparse cache upload."
+          fi
 
-      - name: Reuse Xcode intermediates and Swift packages
+      - name: Restore the latest compatible Xcode build and compiler cache
         id: derived
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
-          path: ~/Library/Developer/Xcode/DerivedData/PersonalSideStore
-          key: personal-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.xcode }}-${{ steps.toolchain.outputs.submodules }}-${{ hashFiles('AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'scripts/ci/personal-build.sh') }}
+          path: ${{ env.XCODE_CACHE_PATH }}
+          key: ${{ steps.toolchain.outputs.prefix }}${{ github.sha }}
+          restore-keys: ${{ steps.toolchain.outputs.prefix }}
 
       - name: Compile and package the Release IPA
         run: |
@@ -155,3 +166,30 @@ jobs:
           path: ~/Library/Developer/Xcode/DerivedData/PersonalSideStore/Build/Products/Release-iphoneos/SideStore.app.dSYM
           if-no-files-found: error
           retention-days: 14
+
+      - name: Save the verified Xcode build and compiler cache
+        id: snapshot
+        if: github.ref == 'refs/heads/develop' && steps.derived.outputs.cache-hit != 'true' && steps.toolchain.outputs.sparse == 'true'
+        uses: actions/cache/save@v4
+        env:
+          # LLVM's on-disk cache uses large sparse files. Preserve their holes across runners.
+          TAR_OPTIONS: --sparse
+        with:
+          path: ${{ env.XCODE_CACHE_PATH }}
+          key: ${{ steps.derived.outputs.cache-primary-key }}
+
+      - name: Retire the previous snapshot only after verifying its replacement
+        if: steps.snapshot.outcome == 'success' && steps.derived.outputs.cache-matched-key != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ steps.toolchain.outputs.prefix }}
+          CURRENT: ${{ steps.derived.outputs.cache-primary-key }}
+          PREVIOUS: ${{ steps.derived.outputs.cache-matched-key }}
+        run: |
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f ref="$GITHUB_REF" -f key="$PREFIX" |
+            jq -r --arg current "$CURRENT" --arg previous "$PREVIOUS" --arg ref "$GITHUB_REF" '
+              [.actions_caches[] | select(.ref == $ref)] as $caches |
+              $caches[] | select(.key == $current and .size_in_bytes > 0) as $new |
+              $caches[] | select(.key == $previous and .version == $new.version and .created_at < $new.created_at) | .id' |
+            while read -r id; do gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"; done

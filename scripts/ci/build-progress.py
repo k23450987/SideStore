@@ -1,5 +1,6 @@
 """Report observed Xcode tasks without streaming compiler commands or private paths."""
 import os
+from collections import Counter
 from pathlib import Path
 import re
 import subprocess
@@ -19,6 +20,32 @@ PHASES = {
     'ProcessInfoPlistFile': 'Processing Info.plist', 'Validate': 'Validating app',
 }
 TARGET = re.compile(r"\(in target '([A-Za-z0-9._ +\-]{1,80})' from project ")
+TIMING = re.compile(r"([\w .+/-]+) \((\d+) tasks?\)\s*\|\s*([\d.]+) seconds?")
+
+
+def build_summary(log):
+    """Count Xcode's task results, not GitHub downloads or timestamp matches."""
+    results = Counter()
+    timings = []
+    with log.open(errors='replace') as stream:
+        for line in stream:
+            line = line.strip()
+            if line in ('Cache hit', 'Cache miss'):
+                results[line] += 1
+            elif match := TIMING.fullmatch(line):
+                timings.append((float(match[3]), match[1], match[2]))
+    hits, misses = results['Cache hit'], results['Cache miss']
+    yield '### Xcode build'
+    if hits + misses:
+        yield f'Cache outcomes reported by Xcode: {hits} hits, {misses} misses ({hits / (hits + misses):.1%} hit rate).'
+    else:
+        yield 'Xcode did not report individual cache outcomes.'
+    if timings:
+        yield '\nTask totals include parallel work and can exceed wall time.\n'
+        yield '| Task | Count | Seconds |'
+        yield '| --- | ---: | ---: |'
+        for seconds, task, count in sorted(timings, reverse=True):
+            yield f'| {task} | {count} | {seconds:.2f} |'
 
 
 def report(command, directory, poll=5, heartbeat=30):
@@ -60,6 +87,12 @@ def report(command, directory, poll=5, heartbeat=30):
             detail = f'Last Xcode output {quiet}s ago' if quiet >= heartbeat else f'Xcode log {offset:,} bytes'
             print(f'[{minutes:02d}:{seconds:02d}] {phase} · {detail}', flush=True)
             reported, last_report = phase, now
+    if process.returncode == 0 and log.exists():
+        summary = '\n'.join(build_summary(log))
+        print(summary, flush=True)
+        if path := os.environ.get('GITHUB_STEP_SUMMARY'):
+            with open(path, 'a') as stream:
+                print(summary, file=stream)
     return process.returncode
 
 

@@ -21,6 +21,9 @@ chmod +x "$tools/ldid"
 export PATH="$tools:$PATH"
 
 python3 scripts/ci/restore-source-times.py "$work"
+cas="$work/CompilationCache.noindex"
+mkdir -p "$cas"
+echo "Compiler cache before build: $(du -sh "$cas" | cut -f1)"
 products="$work/Build/Products/Release-iphoneos"
 # Recreate only the app bundles to avoid shipping resources removed since the cache was saved.
 rm -rf "$products/SideStore.app" "$products/SideBackup.app" "$products/AltWidgetExtension.appex"
@@ -32,6 +35,9 @@ for attempt in 1 2 3; do
         CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO AD_HOC_CODE_SIGNING_ALLOWED=YES \
         DEVELOPMENT_TEAM=XYZ0123456 ORG_IDENTIFIER=com.SideStore MARKETING_VERSION="$version" \
         COMPILER_INDEX_STORE_ENABLE=NO SWIFT_COMPILATION_MODE=incremental \
+        SWIFT_ENABLE_EXPLICIT_MODULES=YES CLANG_ENABLE_EXPLICIT_MODULES=YES \
+        COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_CAS_PATH="$cas" \
+        COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES \
         > "$log" 2>&1; then
         break
     fi
@@ -42,7 +48,8 @@ for attempt in 1 2 3; do
     fi
     echo "Retrying package resolution ($attempt)"
 done
-tail -32 "$log"
+echo "Compiler cache after build: $(du -sh "$cas" | cut -f1)"
+du -sh "$work"/{Build,SourcePackages,ModuleCache.noindex} 2>/dev/null || true
 staging=SideStore.xcarchive/Products/Applications
 mkdir -p "$staging"
 ditto "$products/SideStore.app" "$staging/SideStore.app"
