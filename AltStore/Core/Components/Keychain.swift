@@ -171,6 +171,7 @@ public class Keychain
     public func clearAll()
     {
         debugLog("[Keychain] Clearing all Keychain items related to this instance...")
+        try? SigningVault.clear()
         try? self.keychain.removeAll()
         debugLog("[Keychain] All Keychain items cleared.")
     }

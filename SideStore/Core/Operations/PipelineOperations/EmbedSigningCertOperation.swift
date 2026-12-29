@@ -19,6 +19,13 @@ final class EmbedSigningCertOperation: BasePipelineOperation<InstallAppOperation
         }
         try await super.executePreconditionCheck(parentProgress: parentProgress)
         
+        // Only SideStore's own existing bootstrap path needs a private key.
+        // Secondary apps get their public certificate cached after installation.
+        if context.signer.isAdditional || (SigningAccounts.configured && context.targetAppBundle?.isAltStoreApp != true) {
+            self.setProgress(100)
+            return
+        }
+
         // 1. Resolve the certificate used for signing this app
         guard let cert = self.context.targetSigningCertificate else
         {

@@ -22,6 +22,13 @@ actor TaskMutexSerializer {
     static let shared = TaskMutexSerializer()
     private var isLocked = false
     private var suspensionQueue: [CheckedContinuation<Void, Never>] = []
+
+    /// Keep ownership while the operation suspends, and release on every exit.
+    func withLock<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
+        await lock()
+        defer { unlock() }
+        return try await operation()
+    }
     
     func lock() async {
         if isLocked {

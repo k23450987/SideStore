@@ -10,6 +10,7 @@ import Foundation
 import SideSign
 
 protocol PipelineExecutionHandler: AnyObject, Sendable {
+    func chooseSigningAccount(for bundleID: String, accounts: [SigningAccountInfo]) async throws -> SigningAccountID
     var preflightChecksHandler: PreflightChecksHandler { get }
     var entitlementsReviewHandler: EntitlementsReviewHandler { get }
     var extensionRemovalHandler: ExtensionRemovalHandler { get }
@@ -65,7 +66,7 @@ enum ProfileCustomizationChoice: Sendable {
 }
 
 protocol UserCustomizationHandler: AnyObject, Sendable {
-    func resolveBundleIDOverride(initialBundleID: String) async throws -> (customID: String, appendTeamID: Bool)?
+    func resolveBundleIDOverride(initialBundleID: String, teamID: String) async throws -> (customID: String, appendTeamID: Bool)?
     func resolveInfoPlistCustomization(
         targets: [InfoPlistTarget],
         initialBundleID: String,

@@ -24,13 +24,28 @@ public class DeveloperPortalProxy {
         #endif
     }
     
-    fileprivate init() {}
+    private let accountScope: (team: ALTTeam, authorization: PortalAuthorization)?
+
+    fileprivate init() { accountScope = nil }
+
+    init(team: ALTTeam, authorization: PortalAuthorization) {
+        accountScope = (team, authorization)
+    }
     
     private func getSession() async throws -> ALTAppleAPISession {
-        try await AuthManager.shared.getAuthenticatedSession()
+        if let scope = accountScope {
+            return try await TaskChainCoalescer.shared.coalesce(key: SigningAccountID.sessionKey(teamID: scope.team.identifier)) {
+                try await scope.authorization.session()
+            }
+        }
+        return try await AuthManager.shared.getAuthenticatedSession()
     }
 
     private func getTeam(_ team: ALTTeam? = nil) async throws -> ALTTeam {
+        if let scope = accountScope {
+            guard team == nil || team?.identifier == scope.team.identifier else { throw SigningAccountError.wrongAccount }
+            return scope.team
+        }
         if let team { return team }
         return try await AuthManager.shared.getAuthenticatedTeam()
     }
@@ -253,10 +268,15 @@ class DeveloperPortalProxyWithAuth: DeveloperPortalProxy {
                 anisetteData: ALTAnisetteData, 
                 xcodeVersion: String, 
                 machinePassword: String? = nil,
+                useSideStoreIdentity: Bool,
                 accountRepairHandler: DeveloperPortal.AccountRepairHandler = DeveloperPortal.defaultAccountRepairHandler,
                 verificationHandler: DeveloperPortal.VerificationHandler?) async throws -> (ALTAccount, ALTAppleAPISession) 
     {
-        let authSession = try await ALTAppleAPI.shared.authenticate(
+        // Keep the additional account’s identity headers scoped to its sign-in and two-factor continuation.
+        let portal = useSideStoreIdentity
+            ? DeveloperPortal(customHeaders: DeveloperPortal.shared.customHeaders.withSideStoreIdentity(true))
+            : DeveloperPortal.shared
+        let authSession = try await portal.authenticate(
             appleID: appleID,
             password: password,
             anisetteData: anisetteData,

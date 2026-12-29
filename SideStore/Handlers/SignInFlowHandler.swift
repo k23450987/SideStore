@@ -60,12 +60,10 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
             self.presentedAuthVC = authVC
             
             authVC.authenticationHandler = { [weak self] (appleID, password, completionHandler) in
-                guard let self = self else { return }
+                guard let self, let credsContinuation = self.credentialsContinuation else { return }
+                self.credentialsContinuation = nil
                 self.activeAuthCompletionHandler = completionHandler
-                if let credsContinuation = self.credentialsContinuation {
-                    self.credentialsContinuation = nil
-                    credsContinuation.resume(returning: (appleID, password))
-                }
+                credsContinuation.resume(returning: (appleID, password))
             }
             
             authVC.completionHandler = { [weak self] (result) in
@@ -445,15 +443,18 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
     }
     
     @MainActor
-    func resolveRevocation(certificates: [ALTX509Certificate], teamType: ALTTeamType) async throws -> RevokeDecision {
+    func resolveRevocation(certificates: [ALTX509Certificate], teamType: ALTTeamType, additionalTeamID: String?) async throws -> RevokeDecision {
         guard self.isPresenterAvailable else {
             throw OperationError.invalidParameters("SignInFlowHandler: Cannot resolve certificate revocation because presenting view controller is unavailable")
         }
 
         return try await withCheckedThrowingContinuation { continuation in
+            let message = additionalTeamID.map {
+                $0 + "\n" + signingText("Revoking a certificate can stop apps on other devices from opening. Cancel to keep the certificate and stop adding this account.")
+            } ?? NSLocalizedString("Select iOS Development certificate(s) to revoke:", comment: "")
             let alertController = UIAlertController(
                 title: NSLocalizedString("Revoke Certificates", comment: ""),
-                message: NSLocalizedString("Select iOS Development certificate(s) to revoke:", comment: ""),
+                message: message,
                 preferredStyle: .alert
             )
             
@@ -461,6 +462,10 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
             alertController.setValue(revokeVC, forKey: "contentViewController")
             
             let cancelAction = UIAlertAction(title: NSLocalizedString("Cancel", comment: ""), style: .cancel) { _ in
+                if additionalTeamID != nil {
+                    continuation.resume(throwing: OperationError.cancelled)
+                    return
+                }
                 if teamType == .free {
                     let warningAlert = UIAlertController(
                         title: NSLocalizedString("Warning", comment: ""),
@@ -725,8 +730,11 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
     
     @MainActor
     func complete() async {
+        self.activeAuthCompletionHandler = nil
         if self.navigationController.presentingViewController != nil {
-            self.navigationController.dismiss(animated: true)
+            await withCheckedContinuation { continuation in
+                self.navigationController.dismiss(animated: true) { continuation.resume() }
+            }
         }
     }
     

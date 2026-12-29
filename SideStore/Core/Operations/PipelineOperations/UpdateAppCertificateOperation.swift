@@ -22,6 +22,17 @@ final class UpdateAppCertificateOperation: BasePipelineOperation<InstallAppOpera
         }
         try await super.executePreconditionCheck(parentProgress: parentProgress)
         
+        if context.signer.isAdditional {
+            // ProfileManager and custom P12 overrides belong to the primary account.
+            guard context.targetAppBundle?.isAltStoreApp != true,
+                  !context.targetBundleIdentifier.isAltStoreAppID,
+                  context.overrideProvisioningProfile == nil, context.overrideSigningCertificate == nil else {
+                throw SigningAccountError.wrongAccount
+            }
+            self.setProgress(100)
+            return
+        }
+
         let targetBundleID = self.context.installedApp?.bundleIdentifier ?? self.context.targetBundleIdentifier
         let profileToUse = self.context.overrideProvisioningProfile ?? ProfileManager.shared.getAssignedProfile(for: targetBundleID)
 

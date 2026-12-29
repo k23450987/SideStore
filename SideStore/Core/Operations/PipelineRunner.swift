@@ -47,6 +47,7 @@ final class PipelineRunner: Sendable
     func performSingleOperation(_ operation: AppOperation,
                                 handler: PipelineExecutionHandler,
                                 dbContext: NSManagedObjectContext,
+                                updating appID: NSManagedObjectID? = nil,
                                 completionHandler: @escaping (Result<InstalledApp, Error>) -> Void) -> RefreshGroup
     {
         let group = RefreshGroup(dbContext: dbContext)
@@ -68,7 +69,7 @@ final class PipelineRunner: Sendable
         group.activeTask = Task.detached {
             do {
                 debugLog("[AppManager] performSingleOperation executing task for: \(operation.bundleIdentifier)")
-                try await self.perform([operation], handler: handler, group: group)
+                try await self.perform([operation], handler: handler, group: group, updating: appID)
             } catch {
                 if Task.isCancelled || error is CancellationError {
                     debugLog("[AppManager] performSingleOperation task CANCELLED for: \(operation.bundleIdentifier)")
@@ -101,8 +102,22 @@ final class PipelineRunner: Sendable
     @discardableResult
     func perform(_ operations: [AppOperation],
                  handler: PipelineExecutionHandler,
-                 group: RefreshGroup) async throws -> RefreshGroup
+                 group: RefreshGroup, updating appID: NSManagedObjectID? = nil) async throws -> RefreshGroup
     {
+        try await runOperations(operations, handler: handler, group: group, updating: appID)
+        // Completion can start the next operation (e.g. deactivate then activate).
+        // Clear progress and release the account gate before making that call.
+        await MainActor.run {
+            group.completionHandler?(group.results)
+        }
+        return group
+    }
+
+    private func runOperations(_ operations: [AppOperation], handler: PipelineExecutionHandler,
+                               group: RefreshGroup, updating appID: NSManagedObjectID?) async throws {
+        try SigningOperationGate.shared.beginPipeline(exclusive: SigningAccounts.configured)
+        defer { SigningOperationGate.shared.endPipeline() }
+
         let operations = operations.filter { progress.progress(for: $0) == nil || progress.progress(for: $0)?.isCancelled == true }
         guard !operations.isEmpty else { throw OperationError.cancelled }
         
@@ -211,11 +226,17 @@ final class PipelineRunner: Sendable
         group.isCellularRefreshGroup = isCellularRefreshGroup
         debugLog("[PipelineRunner] Configured pipeline for \(operationsCount) operation(s): isCellularRefreshGroup = \(isCellularRefreshGroup) (isCellularMode = \(CellularRefreshManager.shared.isCellularMode))")
 
+        let signing = try await SigningBatch()
+        let duplicateIDs = Set(Dictionary(grouping: operations, by: \.bundleIdentifier).filter { $0.value.count > 1 }.keys)
         // run the operation pipeline
         try await withThrowingTaskGroup(of: Void.self) { taskGroup in
             for operation in operations {
+                if duplicateIDs.contains(operation.bundleIdentifier) {
+                    recordFailure(SigningAccountError.duplicateApp, operation: operation, group: group)
+                    continue
+                }
                 taskGroup.addTask {
-                    try await self.performOperation(for: operation, handler: handler, group: group, operationsCount: operationsCount)
+                    try await self.performOperation(for: operation, handler: handler, group: group, operationsCount: operationsCount, signing: signing, updating: appID)
                 }
             }
             while let _ = try await taskGroup.next() {}
@@ -224,12 +245,6 @@ final class PipelineRunner: Sendable
         if isCellularRefreshGroup {
             try await finishCellularRefreshes(operations, group: group)
         }
-
-        await MainActor.run {
-            group.completionHandler?(group.results)
-        }
-        
-        return group
     }
     
     private func finishCellularRefreshes(_ operations: [AppOperation], group: RefreshGroup) async throws {
@@ -269,7 +284,8 @@ final class PipelineRunner: Sendable
         }
     }
 
-    func performOperation(for operation: AppOperation, handler: PipelineExecutionHandler, group: RefreshGroup, operationsCount: Int = 1) async throws {
+    private func performOperation(for operation: AppOperation, handler: PipelineExecutionHandler, group: RefreshGroup,
+                                  operationsCount: Int, signing: SigningBatch, updating appID: NSManagedObjectID?) async throws {
         debugLog("[AppManager] performOperation: Starting execution for app: \(operation.bundleIdentifier)")
         defer {
             // request update view context's in-mem coredata caches (coz we worked so far on bg context)
@@ -278,7 +294,9 @@ final class PipelineRunner: Sendable
             }
         }
         do {
-            let result = try await self.performPipeline(for: operation, handler: handler, group: group, operationsCount: operationsCount)
+            let assignment = try await signing.resolve(operation, updating: appID, handler: handler, in: group.dbContext)
+            let result = try await self.performPipeline(for: operation, handler: handler, group: group,
+                                                        operationsCount: operationsCount, signing: assignment)
             // Queued profiles have not yet been installed. The batch owns their
             // results, expiration reminders and widget update.
             if group.isCellularRefreshGroup && group.sharedContext.hasPendingProfiles(for: operation.bundleIdentifier) {
@@ -312,9 +330,9 @@ final class PipelineRunner: Sendable
             if bundleID == StoreApp.altstoreAppID {
                 try await scheduleExpirationWarning(for: result, in: dbContext)
             }
-            await CellularRefreshManager.shared.turnOnDataIfNeeded()
+            if !group.isCellularRefreshGroup { await CellularRefreshManager.shared.turnOnDataIfNeeded() }
         } catch {
-            await CellularRefreshManager.shared.turnOnDataIfNeeded()
+            if !group.isCellularRefreshGroup { await CellularRefreshManager.shared.turnOnDataIfNeeded() }
             recordFailure(error, operation: operation, group: group)
         }
     }
@@ -359,7 +377,8 @@ final class PipelineRunner: Sendable
         group.set(.failure(mappedError), forAppWithBundleIdentifier: operation.bundleIdentifier)
     }
     
-    private func performPipeline(for operation: AppOperation, handler: PipelineExecutionHandler, group: RefreshGroup, operationsCount: Int = 1) async throws -> InstalledApp
+    private func performPipeline(for operation: AppOperation, handler: PipelineExecutionHandler, group: RefreshGroup,
+                                 operationsCount: Int, signing: SigningAssignment) async throws -> InstalledApp
     {
         let pipelineSteps = PipelineStepDefinition.steps(for: operation)
         let context = InstallAppOperationContext(
@@ -369,7 +388,7 @@ final class PipelineRunner: Sendable
             sharedContext: group.sharedContext,
             handler: handler,
             additionalEntitlements: defaultEntitlements,
-            activeSigningCertificate: CertificateManager.shared.activeCertificate?.certificate
+            signing: signing
         )
         context.isCellularRefreshGroup = group.isCellularRefreshGroup
         context.groupOperationsCount = operationsCount

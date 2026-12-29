@@ -52,7 +52,6 @@ class MyAppsViewController: UICollectionViewController
     private var isUpdateSectionCollapsed = true
     private var expandedAppUpdates = Set<String>()
     private var isRefreshingAllApps = false
-    private var refreshGroup: RefreshGroup?
     private var sideloadingProgress: Progress?
     private var dropDestinationIndexPath: IndexPath?
     private var isCheckingForUpdates = false
@@ -298,11 +297,6 @@ class MyAppsViewController: UICollectionViewController
             let appViewController = segue.destination as! AppViewController
             appViewController.app = installedApp.storeApp
             
-        case "showAppIDs":
-            let navigationController = segue.destination as? UINavigationController
-            let appIDsViewController = navigationController?.viewControllers.first as? AppIDsViewController
-            appIDsViewController?.activeTeam = self.activeTeam
-            
         default: break
         }
     }
@@ -497,6 +491,7 @@ private extension MyAppsViewController
             cell.bannerView.button.configure(for: installedApp)
             cell.bannerView.button.isIndicatingActivity = false
             cell.bannerView.configure(for: installedApp, action: .custom(cell.bannerView.button.title(for: .normal) ?? ""))
+            self.showSigningAccount(for: installedApp, in: cell.bannerView)
             
             if cell.bundleIdentifier != installedApp.bundleIdentifier
             {
@@ -584,6 +579,7 @@ private extension MyAppsViewController
             
             cell.bannerView.button.isIndicatingActivity = false
             cell.bannerView.configure(for: installedApp, action: .custom(NSLocalizedString("ACTIVATE", comment: "")))
+            self.showSigningAccount(for: installedApp, in: cell.bannerView)
             
             cell.bannerView.button.tintColor = tintColor
             cell.bannerView.button.removeTarget(self, action: nil, for: .primaryActionTriggered)
@@ -692,6 +688,26 @@ private extension MyAppsViewController
         self.unsupportedUpdates = Set(unsupportedUpdates)
     }
     
+    func usesAdditionalAccount(_ app: InstalledApp) -> Bool {
+        guard SigningAccounts.configured, !app.bundleIdentifier.isAltStoreAppID else { return false }
+        if let team = app.team { return !team.isActiveTeam }
+        guard let directory = try? SigningAccounts.savedDirectory() else { return true }
+        return (try? directory.owner(of: app)) != directory.primary
+    }
+
+    func showSigningAccount(for app: InstalledApp, in banner: AppBannerView) {
+        guard SigningAccounts.configured else { return }
+        let owner: String
+        if !usesAdditionalAccount(app) {
+            owner = signingText("Primary")
+        } else {
+            owner = app.team?.account?.appleID ?? signingText("Check signing account")
+        }
+        let subtitle = banner.subtitleLabel.text ?? ""
+        banner.subtitleLabel.text = [owner, subtitle].filter { !$0.isEmpty }.joined(separator: " · ")
+        banner.accessibilityLabel = [banner.accessibilityLabel, owner].compactMap { $0 }.joined(separator: ", ")
+    }
+
     func fetchAppIDs()
     {
         AppManager.shared.syncAppIDs { (result) in
@@ -708,14 +724,15 @@ private extension MyAppsViewController
     
     @objc private func appIDsViewControllerDidDismiss(_ notification: Notification)
     {
-        DispatchQueue.main.async {
-            self.fetchAppIDs()
-        }
+        // The viewer has already synced the primary cache.
+        self.collectionView.reloadData()
     }
     
     func refresh(_ installedApps: [InstalledApp], completionHandler: @escaping ([String : Result<InstalledApp, Error>]) -> Void)
     {
-        let group = AppManager.shared.refresh(installedApps, presentingViewController: self, group: self.isRefreshingAllApps ? self.refreshGroup : nil)
+        // Install the callback before starting the detached task. An overlapping
+        // shortcut can cause an immediate busy result, even before device readiness.
+        let group = RefreshGroup(dbContext: DatabaseManager.shared.persistentContainer.newBackgroundContext())
         group.completionHandler = { (results) in
             DispatchQueue.main.async {
                 let failures = results.compactMapValues { (result) -> Error? in
@@ -755,11 +772,10 @@ private extension MyAppsViewController
                 }
             }
             
-            self.refreshGroup = nil
             completionHandler(results)
         }
-        
-        self.refreshGroup = group
+
+        AppManager.shared.refresh(installedApps, presentingViewController: self, group: group)
         
         if self.isRefreshingAllApps
         {
@@ -852,6 +868,7 @@ private extension MyAppsViewController
     @IBAction func refreshAllApps(_ sender: UIBarButtonItem)
     {
         Task { @MainActor in
+            guard !self.isRefreshingAllApps else { return }
             let installedApps = InstalledApp.fetchAppsForRefreshingAll(in: DatabaseManager.shared.viewContext)
             guard !installedApps.isEmpty else {
                 let error: Error
@@ -1309,6 +1326,10 @@ private extension MyAppsViewController
                 return
             }
 
+            if self.usesAdditionalAccount(installedApp) && !UserDefaults.standard.isLegacyDeactivationSupported {
+                finish(.failure(SigningAccountError.unsupportedOperation))
+                return
+            }
             if policy.limit != nil
             {
                 self.promptToDeactivateApp(for: installedApp) { result in
@@ -1360,6 +1381,7 @@ private extension MyAppsViewController
         })
 
         for activeApp in deactivationCandidates {
+            if usesAdditionalAccount(activeApp) && !UserDefaults.standard.isLegacyDeactivationSupported { continue }
             alertController.addAction(UIAlertAction(title: activeApp.name, style: .default) { [weak self] _ in
                 guard let self else { return }
                 activeApp.isActive = false
@@ -2042,6 +2064,11 @@ extension MyAppsViewController
             let footerView = collectionView.dequeueReusableSupplementaryView(ofKind: UICollectionView.elementKindSectionFooter, withReuseIdentifier: "InstalledAppsFooter", for: indexPath) as! InstalledAppsCollectionFooterView
             
             guard let team = self.activeTeam else { return footerView }
+            if let directory = try? SigningAccounts.savedDirectory(), directory.accounts.count > 1 {
+                footerView.textLabel.text = String(format: signingText("%d signing accounts"), directory.accounts.count)
+                footerView.textLabel.isHidden = false
+                return footerView
+            }
             switch team.type
             {
             case .free:
@@ -2354,6 +2381,12 @@ extension MyAppsViewController
         // remove non-selected actions from the all-actions ordered list
         // this way the declaration of the action in the above code doesn't determine the context menu order
         actions = orderedActions.filter{ action in actions.contains(action)}
+        if usesAdditionalAccount(installedApp) {
+            actions.removeAll { action in
+                action === backupMenu || action === profileMenu ||
+                    (action === deactivateAction && !UserDefaults.standard.isLegacyDeactivationSupported)
+            }
+        }
         
         var title: String?
                 
@@ -2686,6 +2719,10 @@ extension MyAppsViewController: UICollectionViewDropDelegate
             switch coordinator.proposal.intent
             {
             case .insertIntoDestinationIndexPath:
+                if usesAdditionalAccount(installedApp) && !UserDefaults.standard.isLegacyDeactivationSupported {
+                    self.activate(installedApp)
+                    return
+                }
                 installedApp.isActive = true
                 
                 let previousInstalledApp = self.dataSource.item(at: destinationIndexPath)

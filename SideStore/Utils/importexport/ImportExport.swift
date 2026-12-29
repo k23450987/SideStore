@@ -117,7 +117,11 @@ class ImportExport {
             let sealedBox = try AES.GCM.SealedBox(combined: ciphertext)
             let decryptedData = try AES.GCM.open(sealedBox, using: key)
             let account = try Foundation.JSONDecoder().decode(ImportedAccount.self, from: decryptedData)
-            
+
+            try SigningOperationGate.shared.beginEditing()
+            defer { SigningOperationGate.shared.endEditing() }
+            try await SigningAccounts.validatePrimaryImport(email: account.email)
+            let altCert = try CertificateManager.parse(account.certificateData, password: account.certificatePassword)
             await AuthManager.shared.signOut()
             AuthManager.shared.currentAppleID = account.email
             if let pass = account.password, !pass.isEmpty {
@@ -126,10 +130,11 @@ class ImportExport {
             AnisetteConfigManager.shared.anisetteAdiBlob = account.anisetteAdiBlob
             AnisetteConfigManager.shared.anisetteIdentifier = account.anisetteIdentifier
             
-            let altCert = try CertificateManager.parse(account.certificateData, password: account.certificatePassword)
             try CertificateManager.shared.setActiveCertificate(altCert)
             
             return account
+        } catch let error as SigningAccountError {
+            throw error
         } catch {
             throw BackupEncryptionError.decryptionFailed
         }
@@ -282,14 +287,17 @@ extension ImportExport {
         
         let accountData = try Data(contentsOf: file)
         let account = try Foundation.JSONDecoder().decode(ImportedAccount.self, from: accountData)
-        
+
+        try SigningOperationGate.shared.beginEditing()
+        defer { SigningOperationGate.shared.endEditing() }
+        try await SigningAccounts.validatePrimaryImport(email: account.email)
+        let altCert = try CertificateManager.parse(account.certificateData, password: account.certificatePassword)
         await AuthManager.shared.signOut()
         AuthManager.shared.currentAppleID = account.email
         AuthManager.shared.password = account.password
         AnisetteConfigManager.shared.anisetteAdiBlob = account.anisetteAdiBlob
         AnisetteConfigManager.shared.anisetteIdentifier = account.anisetteIdentifier
         
-        let altCert = try CertificateManager.parse(account.certificateData, password: account.certificatePassword)
         try CertificateManager.shared.setActiveCertificate(altCert)
     }
 }

@@ -6,8 +6,9 @@ on:
       runner:
         description: GitHub-hosted macOS runner
         type: choice
-        default: macos-latest
+        default: macos-26
         options:
+          - macos-26
           - macos-latest
           - macos-26-intel
           - xcode-27
@@ -19,10 +20,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: personal-ipa
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Run regression tests and build SideStore.ipa
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -55,6 +60,18 @@ jobs:
             -o "$RUNNER_TEMP/cellular-refresh-tests"
           "$RUNNER_TEMP/cellular-refresh-tests"
 
+      - name: Test five-account routing, session isolation and mixed cellular refresh
+        run: |
+          xcrun swiftc -parse-as-library -swift-version 5 \
+            SideStore/Core/Auth/Accounts/SigningAccountPolicy.swift \
+            SideStore/Core/Auth/Accounts/SigningAppIDList.swift \
+            SideStore/Core/Operations/RefreshProfiles.swift \
+            SideStore/Utils/concurrency/TaskChainCoalescer.swift \
+            SideStore/Utils/concurrency/TaskMutexSerializer.swift \
+            scripts/ci/SigningAccountTests.swift \
+            -o "$RUNNER_TEMP/signing-tests"
+          "$RUNNER_TEMP/signing-tests"
+
       - name: Test Anisette client info compatibility
         run: |
           xcrun swiftc -parse-as-library -swift-version 5 \
@@ -77,19 +94,51 @@ jobs:
             -o "$RUNNER_TEMP/pairing-tests"
           "$RUNNER_TEMP/pairing-tests"
 
-      - name: Build and check the IPA
+      - name: Test five accounts in the personal build 9 database
         run: |
-          brew install ldid xcbeautify
+          model="AltStore/Core/Model/AltStore.xcdatamodeld/AltStore 17_7.xcdatamodel"
+          # Exact model source from develop at 4720879, also used by build 8.
+          test "$(shasum -a 256 "$model/contents" | cut -d' ' -f1)" = "bdf23a608cb75423a59e785d2bde1882d25b201db3f701569b00711a3e643a19"
+          xcrun --sdk iphoneos momc --iphoneos-deployment-target 15.0 "$model" "$RUNNER_TEMP/personal.mom"
+          xcrun swiftc -parse-as-library -swift-version 5 \
+            SideStore/Core/Auth/Accounts/SigningAccountPolicy.swift \
+            scripts/ci/SigningDatabaseTests.swift \
+            -o "$RUNNER_TEMP/database-tests"
+          "$RUNNER_TEMP/database-tests" seed "$RUNNER_TEMP/personal.mom" "$RUNNER_TEMP/test.sqlite"
+          "$RUNNER_TEMP/database-tests" upgrade "$RUNNER_TEMP/personal.mom" "$RUNNER_TEMP/test.sqlite"
+          "$RUNNER_TEMP/database-tests" seed "$RUNNER_TEMP/personal.mom" "$RUNNER_TEMP/upgrade.sqlite"
+
+      - name: Identify Xcode and pinned dependencies
+        id: toolchain
+        run: |
+          echo "xcode=$(xcodebuild -version | awk '/Build version/ {print $3}')" >> "$GITHUB_OUTPUT"
+          echo "submodules=$(git ls-files -s Dependencies/SideSign Dependencies/minimuxer | shasum -a 256 | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Reuse Xcode intermediates and Swift packages
+        id: derived
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Developer/Xcode/DerivedData/PersonalSideStore
+          key: personal-v1-${{ runner.arch }}-${{ steps.toolchain.outputs.xcode }}-${{ steps.toolchain.outputs.submodules }}-${{ hashFiles('AltStore.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'scripts/ci/personal-build.sh') }}
+
+      - name: Compile and package the Release IPA
+        run: |
           base="$(python3 scripts/ci/workflow.py get-marketing-version)"
           commit="$(python3 scripts/ci/workflow.py commit-id)"
           version="$(python3 scripts/ci/workflow.py compute-normalized "$base" "$GITHUB_RUN_NUMBER" "$commit")"
-          python3 scripts/ci/workflow.py set-marketing-version "$version"
-          python3 scripts/ci/workflow.py build
+          echo "IPA_VERSION=$version" >> "$GITHUB_ENV"
+          python3 scripts/ci/build-progress.py "$version"
+
+      - name: Check the IPA and reopen the previous database
+        run: |
           unzip -tq SideStore.ipa
+          python3 scripts/ci/check-signing-ipa.py SideStore.ipa
+          unzip -p SideStore.ipa 'Payload/SideStore.app/AltStore.momd/AltStore 17_7.mom' > "$RUNNER_TEMP/shipped.mom"
+          "$RUNNER_TEMP/database-tests" upgrade "$RUNNER_TEMP/shipped.mom" "$RUNNER_TEMP/upgrade.sqlite"
           plist="$(unzip -Z1 SideStore.ipa | grep -E '^Payload/[^/]+\.app/Info\.plist$')"
           actual="$(unzip -p SideStore.ipa "$plist" | plutil -extract CFBundleShortVersionString raw -o - -)"
           echo "SideStore $actual"
-          test "$actual" = "$version"
+          test "$actual" = "$IPA_VERSION"
           echo "SideStore $actual" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v7
@@ -98,3 +147,11 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 7
+
+      - name: Preserve matching crash symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: SideStore-dSYM
+          path: ~/Library/Developer/Xcode/DerivedData/PersonalSideStore/Build/Products/Release-iphoneos/SideStore.app.dSYM
+          if-no-files-found: error
+          retention-days: 14

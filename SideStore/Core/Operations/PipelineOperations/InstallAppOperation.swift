@@ -57,7 +57,7 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
         let backgroundContext = self.context.dbBackgroundContext
         
         self.setProgress(10)
-        let authTeam = try await AuthManager.shared.getAuthenticatedTeam()
+        let authTeam = self.context.signer.team
         do {
             let installedApp = try await installApp(
                 in: backgroundContext,
@@ -67,6 +67,11 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
                 storeBuildVersion: storeBuildVersion,
                 authTeam: authTeam
             )
+            if context.signer.isAdditional {
+                // Commit the owner immediately after iOS accepts the installation,
+                // even if a later cache/metadata step fails.
+                try await backgroundContext.perform { try backgroundContext.save() }
+            }
             self.context.installedApp = installedApp
             await CellularRefreshManager.shared.turnOnDataIfNeeded()
             return installedApp
@@ -223,7 +228,7 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
             #keyPath(InstalledApp.customBundleIdentifier), target,
             #keyPath(InstalledApp.resignedBundleIdentifier), resignedAppBundle.bundleIdentifier
         )
-        let customCertSerial = self.context.overrideSigningCertificate?.serialNumber
+        let customCertSerial = context.signer.isAdditional ? certificate.serialNumber : context.overrideSigningCertificate?.serialNumber
         let installedApp = try InstalledApp.first(
                                 satisfying: predicate,
                                 in: backgroundContext
@@ -235,6 +240,9 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
                                 context: backgroundContext
                             )
         if !Self.isDifferentSideStoreContainer(installedApp, resignedAppBundle) {
+            if SigningAccounts.configured, let previous = installedApp.team, previous.identifier != authTeam.identifier {
+                throw SigningAccountError.wrongAccount
+            }
             installedApp.update(
                 resignedAppBundle: resignedAppBundle,
                 certificateSerialNumber: customCertSerial,
@@ -247,6 +255,8 @@ final class InstallAppOperation: BasePipelineOperation<InstallAppOperationContex
             let teamPredicate = NSPredicate(format: "%K == %@", #keyPath(Team.identifier), authTeam.identifier)
             if let team = Team.first(satisfying: teamPredicate, in: backgroundContext) {
                 installedApp.team = team
+            } else if context.signer.isAdditional {
+                throw SigningAccountError.missingOwner
             }
             if let storeApp {
                 let storeAppInContext = backgroundContext.object(with: storeApp.objectID) as? StoreApp

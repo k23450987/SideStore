@@ -20,9 +20,6 @@ public final class AuthManager: @unchecked Sendable {
     
     private init() {}
     
-    private var team: ALTTeam?
-    private var session: ALTAppleAPISession?
-
     public var isAuthenticated: Bool {
         let hasEmail = Keychain.shared.appleIDEmailAddress != nil
         let hasPassword = Keychain.shared.appleIDPassword != nil
@@ -64,8 +61,9 @@ public final class AuthManager: @unchecked Sendable {
         keepAnisetteHeaders: Bool = true,
         keepSideSignHeaders: Bool = true
     ) async {
-        self.session = nil
-        self.team = nil
+        if let directory = try? SigningAccounts.savedDirectory() {
+            for id in directory.additional { try? SigningVault.disconnect(id) }
+        }
         if !keepCertificate {
             debugLog("[AuthManager] Clearing signing certificate in cert manager and keychain.")
             CertificateManager.shared.clearActiveCertificate()
@@ -92,7 +90,7 @@ public final class AuthManager: @unchecked Sendable {
             SideSignConfigManager.shared.resetToDefaults()
         }
 
-        AnisetteDataManager.shared.clearCache()
+        await AnisetteProvider.clearCache()
     }
     
     @discardableResult
@@ -107,25 +105,21 @@ public final class AuthManager: @unchecked Sendable {
             let anisetteData = try await AnisetteProvider.fetch()   // one time pass
             let xcodeVersion = await AnisetteConfigManager.shared.resolvedXcodeVersion()
             
-            let session = ALTAppleAPISession(
+            return ALTAppleAPISession(
                 dsid: adsid,
                 authToken: xcodeToken,
                 anisetteData: anisetteData,
                 xcodeVersion: xcodeVersion
             )
-            self.session = session
-            return session
         }
     }
 
     public func getAuthenticatedTeam() async throws -> ALTTeam {
-        if let team = self.team {
-            return team
+        // Read the active team on its Core Data queue. Share concurrent reads
+        // without keeping an unsynchronized copy across sign-in or sign-out.
+        try await TaskChainCoalescer.shared.coalesce(key: "active_signing_team") {
+            try await self.resolveActiveTeam()
         }
-        
-        let team = try await self.resolveActiveTeam()
-        self.team = team
-        return team
     }
 
     private func resolveActiveTeam() async throws -> ALTTeam {
@@ -161,10 +155,7 @@ public final class AuthManager: @unchecked Sendable {
             skipResign: skipResign,
             skipHowTos: skipHowTos
         )
-        let result = try await signInOperation.execute()
-        self.team = result.team
-        self.session = result.session
-        return result
+        return try await signInOperation.execute()
     }
     
     
@@ -174,6 +165,7 @@ public final class AuthManager: @unchecked Sendable {
                        anisetteData: ALTAnisetteData, 
                        xcodeVersion: String, 
                        machinePassword: String? = nil,
+                       useSideStoreIdentity: Bool = false,
                        accountRepairHandler: DeveloperPortal.AccountRepairHandler = DeveloperPortal.defaultAccountRepairHandler,
                        verificationHandler: DeveloperPortal.VerificationHandler?) async throws -> (ALTAccount, ALTAppleAPISession) 
     {
@@ -183,6 +175,7 @@ public final class AuthManager: @unchecked Sendable {
             anisetteData: anisetteData, 
             xcodeVersion: xcodeVersion, 
             machinePassword: machinePassword,
+            useSideStoreIdentity: useSideStoreIdentity,
             accountRepairHandler: accountRepairHandler, 
             verificationHandler: verificationHandler
         )

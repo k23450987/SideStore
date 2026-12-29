@@ -24,6 +24,7 @@ public struct AnyApp: AppProtocol
     public var bundleIdentifier: String
     public var url: URL?
     public var storeApp: StoreApp?
+    var isBundleIdentifierPlaceholder = false
     
     public init(name: String, bundleIdentifier: String, url: URL?, storeApp: StoreApp?)
     {

@@ -78,7 +78,7 @@ public final class MaintenanceManager {
                 Keychain.shared.clearAll()
                 await AuthManager.shared.signOut(keepCertificate: false, keepAnisetteData: false)
             case 2:
-                AnisetteDataManager.shared.clearCache()
+                await AnisetteProvider.clearCache()
                 await AuthManager.shared.signOut(keepCertificate: true, keepAnisetteData: false)
             case 3:
                 UserDefaults.standard.tunnelOverridePeerIp = nil

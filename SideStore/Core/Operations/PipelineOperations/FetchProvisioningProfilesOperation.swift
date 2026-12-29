@@ -48,7 +48,7 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
             return profiles
         }
 
-        let team = try await AuthManager.shared.getAuthenticatedTeam()
+        let team = self.context.signer.team
         self.debugLog("[FetchProvisioningProfiles] Executing for app \(targetAppBundle.bundleIdentifier), targetBundleID: \(effectiveBundleId), team: \(team.identifier), useMainProfile: \(self.context.useMainProfile)")
         
         self.setProgress(10)
@@ -144,7 +144,11 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
                                           parentAppBundle: ALTApplication?,
                                           team: ALTTeam) async throws -> ALTProvisioningProfile {
         let parentID: String
-        if let preferredBundleID = await self.getPreferredBundleID(for: targetAppBundle, team: team) {
+        // Preserve an existing secondary app's exact installed ID, including
+        // custom identifiers that do not have a team suffix.
+        if let existingID = self.context.signing.existingBundleID {
+            parentID = existingID
+        } else if let preferredBundleID = await self.getPreferredBundleID(for: targetAppBundle, team: team) {
             parentID = preferredBundleID
         } else if self.context.appendTeamID {
             parentID = "\(self.context.targetBundleIdentifier).\(team.identifier)"
@@ -185,8 +189,14 @@ class FetchProvisioningProfilesOperation: BasePipelineOperation<InstallAppOperat
         
         verboseLog(targetAppBundle.dumpMachOInfo())
         self.debugLog("[FetchProvisioningProfiles] Fetching provisioning profile from Apple for App ID \(groupAppID.bundleIdentifier)...")
-        let profile = try await DeveloperPortalProxy.shared.downloadProvisioningProfile(for: groupAppID, deviceType: DeveloperPortalProxy.currentDeviceType, team: team)
+        let profile = try await self.context.signer.portal.downloadProvisioningProfile(for: groupAppID, deviceType: DeveloperPortalProxy.currentDeviceType, team: team)
         self.debugLog("[FetchProvisioningProfiles] Provisioning profile fetched for \(groupAppID.bundleIdentifier) (Name: \(profile.name), Expiration: \(String(describing: profile.expirationDate)))")
+        if context.signer.isAdditional {
+            let requirement = SigningProfileRequirement(teamID: team.identifier, bundleID: bundleID,
+                                                        certificateSerial: context.targetSigningCertificate?.serialNumber ?? "")
+            try requirement.validate(profileTeam: profile.teamIdentifier, profileBundle: profile.bundleIdentifier,
+                                     profileSerials: profile.certificates.map(\.serialNumber))
+        }
         return profile
     }
 }
@@ -199,13 +209,13 @@ private extension FetchProvisioningProfilesOperation{
                                bundleIdentifier: String,
                                team: ALTTeam) async throws -> ALTAppID {
         let appIDs = try await TaskChainCoalescer.shared.coalesce(key: "fetch_app_ids_\(team.identifier)") {
-            if let cachedAppIDs = self.context.sharedContext.appIDs {
+            if let cachedAppIDs = self.context.signer.cache.appIDs {
                 self.debugLog("[FetchProvisioningProfiles] Using cached App IDs from shared context.")
                 return cachedAppIDs
             }
             self.debugLog("[FetchProvisioningProfiles] Fetching existing App IDs from Apple for team \(team.identifier)...")
-            let fetchedAppIDs = try await DeveloperPortalProxy.shared.fetchAppIDs(for: team)
-            self.context.sharedContext.appIDs = fetchedAppIDs
+            let fetchedAppIDs = try await self.context.signer.portal.fetchAppIDs(for: team)
+            self.context.signer.cache.appIDs = fetchedAppIDs
             self.verboseLog("[FetchProvisioningProfiles] Found \(fetchedAppIDs.count) existing App IDs on portal for team \(team.identifier): \(fetchedAppIDs.map { $0.bundleIdentifier })")
             return fetchedAppIDs
         }
@@ -222,9 +232,9 @@ private extension FetchProvisioningProfilesOperation{
             
             let appIDName = self.sanitizeAppIDName(name: name, bundleIdentifier: bundleIdentifier)
             
-            self.debugLog("[FetchProvisioningProfiles] Calling DeveloperPortalProxy.shared.addAppID with name '\(appIDName)' and identifier '\(bundleIdentifier)'...")
-            let appID = try await DeveloperPortalProxy.shared.addAppID(name: appIDName, bundleIdentifier: bundleIdentifier, team: team)
-            self.context.sharedContext.appendAppID(appID)
+            self.debugLog("[FetchProvisioningProfiles] Calling addAppID with name '\(appIDName)' and identifier '\(bundleIdentifier)'...")
+            let appID = try await self.context.signer.portal.addAppID(name: appIDName, bundleIdentifier: bundleIdentifier, team: team)
+            self.context.signer.cache.appendAppID(appID)
             self.debugLog("[FetchProvisioningProfiles] Successfully registered new App ID '\(appID.bundleIdentifier)' on Apple portal.")
             return appID
         }
@@ -290,7 +300,7 @@ private extension FetchProvisioningProfilesOperation{
         appID.features = targetFeatures
         
         do {
-            let updated = try await DeveloperPortalProxy.shared.updateAppID(appID, team: team)
+            let updated = try await self.context.signer.portal.updateAppID(appID, team: team)
             self.verboseLog("[FetchProvisioningProfiles] Updated features for App ID \(updated.bundleIdentifier).")
             return updated
         } catch {
@@ -357,13 +367,13 @@ private extension FetchProvisioningProfilesOperation{
         
         do {
             let appGroups = try await TaskChainCoalescer.shared.coalesce(key: "fetch_app_groups_\(team.identifier)") {
-                if let cachedGroups = self.context.sharedContext.appGroups {
+                if let cachedGroups = self.context.signer.cache.appGroups {
                     self.debugLog("[FetchProvisioningProfiles] Using cached App Groups from shared context.")
                     return cachedGroups
                 }
                 self.debugLog("[FetchProvisioningProfiles] Fetching existing App Groups from Apple for team \(team.identifier)...")
-                let fetched = try await DeveloperPortalProxy.shared.fetchAppGroups(for: team)
-                self.context.sharedContext.appGroups = fetched
+                let fetched = try await self.context.signer.portal.fetchAppGroups(for: team)
+                self.context.signer.cache.appGroups = fetched
                 self.verboseLog("[FetchProvisioningProfiles] Found \(fetched.count) existing App Groups on portal for team \(team.identifier): \(fetched.map { $0.groupIdentifier })")
                 return fetched
             }
@@ -376,19 +386,19 @@ private extension FetchProvisioningProfilesOperation{
                 guard seenGroupIDs.insert(adjustedGroupIdentifier).inserted else { continue }
                 
                 let group: ALTAppGroup
-                if let existing = self.context.sharedContext.appGroups?.first(where: { $0.groupIdentifier == adjustedGroupIdentifier }) {
+                if let existing = self.context.signer.cache.appGroups?.first(where: { $0.groupIdentifier == adjustedGroupIdentifier }) {
                     group = existing
                 } else {
                     // Not all characters are allowed in group names, so we replace periods with spaces (like Apple does).
                     let name = "SideStore " + groupIdentifier.replacingOccurrences(of: ".", with: " ")
                     do {
-                        group = try await TaskChainCoalescer.shared.coalesce(key: "add_app_group_\(adjustedGroupIdentifier)") {
+                        group = try await TaskChainCoalescer.shared.coalesce(key: "add_app_group_\(team.identifier)_\(adjustedGroupIdentifier)") {
                             // skip add if already added into shared by other tasks
-                            if let existing = self.context.sharedContext.appGroups?.first(where: { $0.groupIdentifier == adjustedGroupIdentifier }) {
+                            if let existing = self.context.signer.cache.appGroups?.first(where: { $0.groupIdentifier == adjustedGroupIdentifier }) {
                                 return existing
                             }
-                            let newGroup = try await DeveloperPortalProxy.shared.addAppGroup(name: name, groupIdentifier: adjustedGroupIdentifier, team: team)
-                            self.context.sharedContext.appendAppGroup(newGroup)
+                            let newGroup = try await self.context.signer.portal.addAppGroup(name: name, groupIdentifier: adjustedGroupIdentifier, team: team)
+                            self.context.signer.cache.appendAppGroup(newGroup)
                             self.verboseLog("[FetchProvisioningProfiles] Created new App Group \(newGroup.groupIdentifier).")
                             return newGroup
                         }
@@ -400,7 +410,7 @@ private extension FetchProvisioningProfilesOperation{
                 groups.append(group)
             }
             
-            try await DeveloperPortalProxy.shared.assignAppID(appID, to: Array(groups), team: team)
+            try await self.context.signer.portal.assignAppID(appID, to: Array(groups), team: team)
             let groupIDs = groups.map { $0.groupIdentifier }
             self.debugLog("[FetchProvisioningProfiles] Assigned App ID \(appID.bundleIdentifier) to App Groups \(groupIDs.description).")
             

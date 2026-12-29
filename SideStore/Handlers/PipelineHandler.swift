@@ -339,7 +339,38 @@ final class PipelineHandler: PipelineExecutionHandler,
     }
 
     @MainActor
-    func resolveBundleIDOverride(initialBundleID: String) async throws -> (customID: String, appendTeamID: Bool)? {
+    func chooseSigningAccount(for bundleID: String, accounts: [SigningAccountInfo]) async throws -> SigningAccountID {
+        // Install IPA in Shortcuts runs without a presenter. This method is
+        // reached only for genuinely new apps, never for a missing owner.
+        if presenterProvider == nil {
+            guard let primary = accounts.first(where: { $0.isPrimary && $0.connected }) else {
+                throw OperationError.notAuthenticated
+            }
+            return primary.id
+        }
+        guard let presenter = activePresenter, presenter.viewIfLoaded?.window != nil else {
+            throw SigningAccountError.missingOwner
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            let alert = UIAlertController(title: signingText("Choose Signing Account"), message: bundleID, preferredStyle: .alert)
+            for account in accounts {
+                let suffix = account.isPrimary ? " · " + signingText("Primary") :
+                    (account.connected ? "" : " · " + signingText("Signed Out"))
+                let action = UIAlertAction(title: account.email + suffix, style: .default) { _ in
+                    continuation.resume(returning: account.id)
+                }
+                action.isEnabled = account.connected
+                alert.addAction(action)
+            }
+            alert.addAction(UIAlertAction(title: signingText("Cancel"), style: .cancel) { _ in
+                continuation.resume(throwing: OperationError.cancelled)
+            })
+            presenter.present(alert, animated: true)
+        }
+    }
+
+    @MainActor
+    func resolveBundleIDOverride(initialBundleID: String, teamID: String) async throws -> (customID: String, appendTeamID: Bool)? {
         guard let presenter = self.activePresenter else {
             return (initialBundleID, true)
         }
@@ -353,9 +384,6 @@ final class PipelineHandler: PipelineExecutionHandler,
             preferredStyle: .alert
         )
         
-        let team = try await AuthManager.shared.getAuthenticatedTeam()
-        debugLog("[PipelineHandler] resolveBundleIDOverride: initialBundleID='\(initialBundleID)', teamID='\(team.identifier)', isAuthenticated=\(AuthManager.shared.isAuthenticated)")
-        let teamID = team.identifier
         guard !teamID.isEmpty else {
             debugLog("[PipelineHandler] resolveBundleIDOverride FAILED: teamID is empty")
             throw OperationError.invalidParameters("Active developer team identifier is empty.")

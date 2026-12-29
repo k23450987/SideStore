@@ -9,6 +9,17 @@
 import Foundation
 import SideSign
 
+extension SideSignHeaders {
+    // The pinned SideSign revision supplies identity defaults even for legacy JSON.
+    // Only additional account sign-ins use those two fields.
+    func withSideStoreIdentity(_ enabled: Bool) -> Self {
+        var headers = self
+        headers.grandSlam.clientAppName = enabled ? SideSign.Constants.GrandSlam.clientAppName : ""
+        headers.grandSlam.clientBundleID = enabled ? SideSign.Constants.GrandSlam.clientBundleID : ""
+        return headers
+    }
+}
+
 public actor SideSignConfigManager {
     public static let shared = SideSignConfigManager()
     
@@ -18,26 +29,21 @@ public actor SideSignConfigManager {
     }
     
     public func loadConfig() -> SideSignHeaders {
-        if let data = try? Data(contentsOf: configFileURL),
-           let config = try? Foundation.JSONDecoder().decode(SideSignHeaders.self, from: data) {
-            DeveloperPortal.shared.customHeaders = config
-            return config
+        applyConfigToDeveloperPortal()
+    }
+
+    @discardableResult
+    public nonisolated func applyConfigToDeveloperPortal() -> SideSignHeaders {
+        let saved = (try? Data(contentsOf: configFileURL)).flatMap {
+            try? JSONDecoder().decode(SideSignHeaders.self, from: $0)
         }
-        let defaultConfig = SideSignHeaders()
-        DeveloperPortal.shared.customHeaders = defaultConfig
-        return defaultConfig
+        let config = (saved ?? SideSignHeaders()).withSideStoreIdentity(false)
+        DeveloperPortal.shared.customHeaders = config
+        return config
     }
     
-    public nonisolated func applyConfigToDeveloperPortal() {
-        if let data = try? Data(contentsOf: configFileURL),
-           let config = try? Foundation.JSONDecoder().decode(SideSignHeaders.self, from: data) {
-            DeveloperPortal.shared.customHeaders = config
-        } else {
-            DeveloperPortal.shared.customHeaders = SideSignHeaders()
-        }
-    }
-    
-    public func saveConfig(_ config: SideSignHeaders) {
+    public func saveConfig(_ headers: SideSignHeaders) {
+        let config = headers.withSideStoreIdentity(false)
         let encoder = Foundation.JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         if let data = try? encoder.encode(config) {
@@ -48,7 +54,7 @@ public actor SideSignConfigManager {
     
     public func importFromFile(url: URL) throws -> SideSignHeaders {
         let data = try Data(contentsOf: url)
-        let config = try Foundation.JSONDecoder().decode(SideSignHeaders.self, from: data)
+        let config = try Foundation.JSONDecoder().decode(SideSignHeaders.self, from: data).withSideStoreIdentity(false)
         saveConfig(config)
         return config
     }
@@ -63,7 +69,7 @@ public actor SideSignConfigManager {
     @discardableResult
     public nonisolated func resetToDefaults() -> SideSignHeaders {
         deleteConfigFile()
-        let defaultConfig = SideSignHeaders()
+        let defaultConfig = SideSignHeaders().withSideStoreIdentity(false)
         DeveloperPortal.shared.customHeaders = defaultConfig
         return defaultConfig
     }

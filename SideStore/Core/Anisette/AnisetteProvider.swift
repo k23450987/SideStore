@@ -10,13 +10,25 @@ import Foundation
 import SideSign
 
 enum AnisetteProvider {
+    // Independent team sessions can reach SideSign at the same time. Its
+    // device cache and provisioning data must have only one writer at a time.
+    private static let deviceAccess = TaskMutexSerializer()
+
     static func fetch(handler: AnisetteServerHandler? = nil) async throws -> ALTAnisetteData {
-        if UserDefaults.standard.useOnDeviceAnisette {
-            debugLog("[AnisetteProvider] Fetching anisette via On-Device Anisette (ODA)...")
-            return try await OnDeviceAnisetteManager.shared.fetchAnisetteData()
-        } else {
+        try await deviceAccess.withLock {
+            try Task.checkCancellation()
+            if UserDefaults.standard.useOnDeviceAnisette {
+                debugLog("[AnisetteProvider] Fetching anisette via On-Device Anisette (ODA)...")
+                return try await OnDeviceAnisetteManager.shared.fetchAnisetteData()
+            }
             debugLog("[AnisetteProvider] Fetching anisette via remote server...")
             return try await fetchRemote(handler: handler)
+        }
+    }
+
+    static func clearCache() async {
+        await deviceAccess.withLock {
+            SideSign.AnisetteDataManager.shared.clearCache()
         }
     }
 

@@ -158,7 +158,8 @@ private extension AuthenticationViewController
 {
     @IBAction func authenticate()
     {
-        guard let (emailAddress, password) = self.validate() else { return }
+        guard !self.signInButton.isIndicatingActivity,
+              let (emailAddress, password) = self.validate() else { return }
         
         self.appleIDTextField.resignFirstResponder()
         self.passwordTextField.resignFirstResponder()

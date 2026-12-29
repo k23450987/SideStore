@@ -33,9 +33,7 @@ protocol SignInHandler: AnyObject, CertificateProvisioningHandler, DeviceProvisi
     func resolveTeam(_ teams: [ALTTeam]) async throws -> ALTTeam
     func resolveProvisioningError(_ error: Error) async -> ProvisioningErrorDecision
     func resolvePostAuth() async
-    
-    func resolveRevocation(certificates: [ALTX509Certificate], teamType: ALTTeamType) async throws -> RevokeDecision
-    
+
     func showCertificateSkipAcknowledgment() async
     func showDeviceRegistrationSkipAcknowledgment() async
     

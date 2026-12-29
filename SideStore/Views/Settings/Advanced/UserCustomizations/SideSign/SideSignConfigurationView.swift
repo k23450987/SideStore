@@ -67,7 +67,9 @@ class SideSignConfigurationViewModel: ObservableObject {
                 service: grandSlamService.isEmpty ? Constants.GrandSlam.service : grandSlamService,
                 headerVersion: grandSlamHeaderVersion.isEmpty ? Constants.GrandSlam.headerVersion : grandSlamHeaderVersion,
                 authApp: grandSlamAuthApp.isEmpty ? Constants.GrandSlam.authApp : grandSlamAuthApp,
-                userAgent: grandSlamUserAgent.isEmpty ? Constants.GrandSlam.userAgent : grandSlamUserAgent
+                userAgent: grandSlamUserAgent.isEmpty ? Constants.GrandSlam.userAgent : grandSlamUserAgent,
+                clientBundleID: "",
+                clientAppName: ""
             ),
             appleAuth: SideSignHeaders.AppleAuth(
                 appIDKey: appleAuthAppIDKey.isEmpty ? Constants.AppleAuth.appIDKey : appleAuthAppIDKey,

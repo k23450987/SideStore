@@ -21,6 +21,7 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     
     private var appleIDEmailAddress: String?
     private var requiresPostAuthFlow = false
+    private let additionalSignIn: AdditionalSignIn?
     
     let signInHandler: SignInHandler
     let anisetteServerHandler: AnisetteServerHandler
@@ -38,14 +39,16 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
         skipDeviceRegistration: Bool = false,
         skipCertificateProvisioning: Bool = false,
         skipResign: Bool = false,
-        skipHowTos: Bool = false
+        skipHowTos: Bool = false,
+        additionalSignIn: AdditionalSignIn? = nil
     ) throws {
+        self.additionalSignIn = additionalSignIn
         self.signInHandler = signInHandler
         self.anisetteServerHandler = anisetteServerHandler
         self.skipDeviceRegistration = skipDeviceRegistration
         self.skipCertificateProvisioning = skipCertificateProvisioning
-        self.skipResign = skipResign
-        self.skipHowTos = skipHowTos
+        self.skipResign = skipResign || additionalSignIn != nil
+        self.skipHowTos = skipHowTos || additionalSignIn != nil
         self.certificateFlow = CertificateProvisioningFlow(
             handler: signInHandler,
             skipCertificateProvisioning: skipCertificateProvisioning
@@ -86,7 +89,7 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             return authResult
         } catch {
             self.debugLog("[SignInOperation] execute caught error during authentication: \(error). Cleaning up...")
-            if !AuthManager.shared.hasStoredPassword &&
+            if additionalSignIn == nil && !AuthManager.shared.hasStoredPassword &&
                !AuthManager.shared.hasStoredXcodeToken
             {
                 await AuthManager.shared.signOut()
@@ -103,6 +106,10 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
         reportProgress(stepWeight)
 
         if self.isCancelled { throw OperationError.cancelled }
+
+        if let request = additionalSignIn {
+            return try await addAccount(request, account: account, session: session)
+        }
 
         // Resolve Team & Save State
         let team = try await self.fetchTeam(for: account, session: session)
@@ -135,6 +142,9 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
                 
                 self.requiresPostAuthFlow = true
                 return (account, session)
+            } catch SideSign.ServerError.underlyingError(code: -20970, message: _) where additionalSignIn != nil {
+                // Stop before team selection, provisioning or any account writes.
+                throw SigningAccountError.signInRejected
             } catch {
                 self.debugLog("[SignInOperation] authenticationLoop: Attempt failed with error: \(error)")
                 await handler.handleSignInResult(.failure(error))
@@ -155,6 +165,7 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             password: password,
             anisetteData: anisetteData,
             xcodeVersion: xcodeVersion,
+            useSideStoreIdentity: additionalSignIn != nil,
             accountRepairHandler: { url, message in
                 await handler.accountRepair(url: url, message: message)
             },
@@ -163,6 +174,11 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             }
         )
         
+        // Only the primary flow writes the legacy single-account Keychain slots.
+        if additionalSignIn != nil { return (account, session) }
+        if let directory = try SigningAccounts.savedDirectory(), directory.primary.accountID != account.identifier {
+            throw SigningAccountError.primaryChanged
+        }
         AuthManager.shared.adsid = session.dsid
         AuthManager.shared.xcodeToken = session.authToken
         AuthManager.shared.currentAppleID = appleID
@@ -171,6 +187,34 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
         return (account, session)
     }
 
+
+    private func addAccount(_ request: AdditionalSignIn, account: ALTAccount,
+                            session: ALTAppleAPISession) async throws -> SignInResult {
+        let teams = try await ALTAppleAPI.shared.fetchTeams(for: account, session: session)
+        guard let team = teams.first(where: { $0.type == .free }) else {
+            throw SigningAccountError.personalTeamRequired
+        }
+        let id = SigningAccountID(accountID: account.identifier, teamID: team.identifier)
+        let next = try request.directory.adding(id, reconnecting: request.reconnecting)
+        let authorization = try PortalAuthorization(session: session)
+        let portal = DeveloperPortalProxy(team: team, authorization: authorization)
+        let prior = try SigningVault.load(id)?.signingCertificate()
+        let registration = DeviceRegistrationFlow(portal: portal)
+        try await registration.registerCurrentDevice(for: team)
+        try Task.checkCancellation()
+        let certificate = try await certificateFlow.additionalCertificate(for: team, portal: portal, previous: prior)
+        let record = AdditionalSigningRecord(owner: id, authorization: authorization,
+                                             certificate: try certificate.unencryptedP12Data())
+        guard try record.signingCertificate().serialNumber == certificate.serialNumber else {
+            throw SigningAccountError.changedCertificate
+        }
+        guard try await SigningAccounts.currentDirectory() == request.directory else {
+            throw SigningAccountError.primaryChanged
+        }
+        try await saveTeamAndAccount(team, makeActive: false)
+        try SigningAccounts.store(record, in: next)
+        return SignInResult(team: team, certificate: certificate, session: session)
+    }
 
     private func provision(team: ALTTeam,
                            session: ALTAppleAPISession,
@@ -273,6 +317,9 @@ private extension SignInOperation {
             }
             
             if let tempTeam = Team.first(satisfying: NSPredicate(format: "%K == %@", #keyPath(Team.identifier), altTeam.identifier), in: context) {
+                if !makeActive && (tempTeam.isActiveTeam || tempTeam.account?.identifier != accountIdentifier) {
+                    throw SigningAccountError.wrongAccount
+                }
                 team = tempTeam
             } else {
                 team = Team(altTeam, account: account, context: context)
@@ -326,6 +373,12 @@ private extension SignInOperation {
             throw DeveloperPortalError.noTeams
         }
         
+        if let directory = try SigningAccounts.savedDirectory() {
+            guard let primary = teams.first(where: { $0.identifier == directory.primary.teamID }) else {
+                throw SigningAccountError.primaryChanged
+            }
+            return primary
+        }
         let selectedTeam: ALTTeam
         if teams.count == 1 {
             selectedTeam = teams[0]

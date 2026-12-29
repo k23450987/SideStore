@@ -217,9 +217,6 @@ class PipelineOperationContext: OperationContext
 final class SharedPipelineContext: @unchecked Sendable
 {
     private let lock = NSLock()
-    private var rawAppIDs: [ALTAppID]?
-    private var rawAppGroups: [ALTAppGroup]?
-
     private var pendingProfiles: [String: PendingProfileBatch] = [:]
 
     func hasPendingProfiles(for bundleID: String) -> Bool {
@@ -232,6 +229,16 @@ final class SharedPipelineContext: @unchecked Sendable
             return pendingProfiles
         }
     }
+
+    func addPendingProfileBatch(_ batch: PendingProfileBatch) {
+        lock.withLock { pendingProfiles[batch.bundleID] = batch }
+    }
+}
+
+final class SigningPortalCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var rawAppIDs: [ALTAppID]?
+    private var rawAppGroups: [ALTAppGroup]?
 
     var appIDs: [ALTAppID]? {
         get { lock.withLock { rawAppIDs } }
@@ -250,15 +257,11 @@ final class SharedPipelineContext: @unchecked Sendable
     func appendAppGroup(_ appGroup: ALTAppGroup) {
         lock.withLock { rawAppGroups = (rawAppGroups ?? []) + [appGroup] }
     }
-
-    func addPendingProfileBatch(_ batch: PendingProfileBatch) {
-        lock.withLock { pendingProfiles[batch.bundleID] = batch }
-    }
 }
 
 class InstallAppOperationContext: PipelineOperationContext
 {
-    let bundleIdentifier: String
+    private(set) var bundleIdentifier: String
     var customBundleIdentifier: String?
     var customInfoPlistByBundleID: [String: [String: any Sendable]] = [:]
     var customEntitlementsByBundleID: [String: [String: any Sendable]] = [:]
@@ -274,7 +277,9 @@ class InstallAppOperationContext: PipelineOperationContext
 
     var overrideSigningCertificate: ALTCertificate?
     var overrideProvisioningProfile: ALTProvisioningProfile?
-    let activeSigningCertificate: ALTCertificate?
+    private(set) var signing: SigningAssignment
+    var signer: AppSigner { signing.signer }
+    var activeSigningCertificate: ALTCertificate? { signer.certificate }
 
     var targetSigningCertificate: ALTCertificate? {
         overrideSigningCertificate ?? activeSigningCertificate
@@ -286,6 +291,14 @@ class InstallAppOperationContext: PipelineOperationContext
     let sharedContext: SharedPipelineContext
 
     var targetBundleIdentifier: String { customBundleIdentifier ?? bundleIdentifier }
+
+    func setDownloadedApp(_ app: ALTApplication) async throws {
+        if let batch = signing.pendingInstall {
+            signing = try await batch.resolve(.install(app), updating: nil, handler: handler, in: dbBackgroundContext)
+            bundleIdentifier = app.bundleIdentifier
+        }
+        targetAppBundle = app
+    }
 
     lazy var temporaryDirectory: URL = {
         let temporaryDirectory = FileManager.default.uniqueTemporaryURL()
@@ -334,13 +347,13 @@ class InstallAppOperationContext: PipelineOperationContext
         sharedContext: SharedPipelineContext,
         handler: PipelineExecutionHandler,
         additionalEntitlements: [ALTEntitlement: any Sendable] = [:],
-        activeSigningCertificate: ALTCertificate? = nil,
+        signing: SigningAssignment,
         overrideSigningCertificate: ALTCertificate? = nil
     ) {
         self.bundleIdentifier = bundleIdentifier
         self.sharedContext = sharedContext
         self.additionalEntitlements = additionalEntitlements
-        self.activeSigningCertificate = activeSigningCertificate
+        self.signing = signing
         self.overrideSigningCertificate = overrideSigningCertificate
         super.init(
             pipelineSteps: pipelineSteps,

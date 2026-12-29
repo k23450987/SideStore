@@ -478,7 +478,9 @@ final class AppManager: ObservableObject, @unchecked Sendable
                 return AnyApp(name: appName, bundleIdentifier: bundleID, url: url, storeApp: nil)
             }
             let name = url.deletingPathExtension().lastPathComponent
-            return AnyApp(name: name, bundleIdentifier: name, url: url, storeApp: nil)
+            var app = AnyApp(name: name, bundleIdentifier: name, url: url, storeApp: nil)
+            app.isBundleIdentifierPlaceholder = true
+            return app
         }
     }
 
@@ -537,7 +539,8 @@ final class AppManager: ObservableObject, @unchecked Sendable
         let group = self.pipelineRunner.performSingleOperation(
             .update(appVersion, customBundleIdentifier: installedApp.customBundleIdentifier), 
             handler: pipelineHandler, 
-            dbContext: dbContext, 
+            dbContext: dbContext,
+            updating: installedApp.objectID,
             completionHandler: completionHandler
         )
         return group.progress
@@ -565,7 +568,7 @@ final class AppManager: ObservableObject, @unchecked Sendable
                 try await self.pipelineRunner.perform(installedApps.map { .refresh($0) }, handler: pipelineHandler, group: actualGroup)
             } catch {
                 actualGroup.error = error
-                let results = Dictionary(uniqueKeysWithValues: installedApps.map { ($0.bundleIdentifier, Result<InstalledApp, Error>.failure(error)) })
+                let results = Dictionary(installedApps.map { ($0.bundleIdentifier, Result<InstalledApp, Error>.failure(error)) }, uniquingKeysWith: { first, _ in first })
                 actualGroup.completionHandler?(results)
             }
         }
@@ -730,6 +733,7 @@ typealias InstallTarget = AppManager.InstallTarget
 extension AppManager: PipelineProgress, PipelineExecutionContext, PipelineErrorLogger {
     
     private func makePipelineHandler(presentingViewController: UIViewController?) -> PipelineExecutionHandler {
+        guard presentingViewController != nil else { return PipelineHandler() }
         return PipelineHandler(
             isResignActive: presentingViewController is ResignAltStoreViewController,
             presenterProvider: { [weak presentingViewController] in

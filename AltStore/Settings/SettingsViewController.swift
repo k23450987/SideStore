@@ -26,6 +26,7 @@ extension SettingsViewController
     {
         case signIn
         case account
+        case signingAccounts
         case patreon
         case display
         case appRefresh
@@ -108,6 +109,7 @@ extension SettingsViewController
 final class SettingsViewController: UITableViewController
 {
     private var activeTeam: ALTTeam?
+    private lazy var signingAccounts = SigningAccountsSection(settings: self)
     private var accountStatus: AccountVerificationRow.Status = .completed
     private var accountVerificationTask: Task<Void, Never>?
     
@@ -408,9 +410,11 @@ private extension SettingsViewController
                 
                 self.activeTeam = team
                 self.startAccountVerification(for: team)
+                self.signingAccounts.reload(for: team.identifier)
             }
             else
             {
+                self.signingAccounts.reset()
                 self.activeTeam = nil
                 self.accountVerificationTask?.cancel()
                 self.accountVerificationTask = nil
@@ -523,6 +527,13 @@ private extension SettingsViewController
             settingsHeaderFooterView.button.addTarget(self, action: #selector(SettingsViewController.signOut(_:)), for: .primaryActionTriggered)
             settingsHeaderFooterView.button.isHidden = false
             
+        case .signingAccounts:
+            if isHeader {
+                settingsHeaderFooterView.primaryLabel.text = self.signingAccounts.title
+            } else {
+                settingsHeaderFooterView.secondaryLabel.text = signingText("Choose an account when installing an app. Refresh All uses each app’s original account. SideStore and advanced developer settings use the primary account.")
+            }
+
         case .appRefresh:
             if isHeader
             {
@@ -631,7 +642,9 @@ private extension SettingsViewController
         
         let alertController = UIAlertController(
             title: NSLocalizedString("Sign Out", comment: ""),
-            message: NSLocalizedString("Are you sure you want to sign out? You will no longer be able to install or refresh apps once you sign out.", comment: ""),
+            message: SigningAccounts.configured
+                ? signingText("This signs out all signing accounts. Sign in with the same primary account to reconnect them.")
+                : NSLocalizedString("Are you sure you want to sign out? You will no longer be able to install or refresh apps once you sign out.", comment: ""),
             preferredStyle: .alert
         )
         
@@ -644,7 +657,14 @@ private extension SettingsViewController
             let keepAnisette = contentVC.isKeepAnisetteChecked
             let keepAnisetteHeaders = contentVC.isKeepAnisetteHeadersChecked
             let keepSideSignHeaders = contentVC.isKeepSideSignHeadersChecked
+            do {
+                try SigningOperationGate.shared.beginEditing()
+            } catch {
+                if let self { ToastView(error: error).show(in: self) }
+                return
+            }
             Task.detached { [weak self] in
+                defer { SigningOperationGate.shared.endEditing() }
                 await AuthManager.shared.signOut(
                     keepCertificate: keepCert,
                     keepAnisetteData: keepAnisette,
@@ -924,6 +944,9 @@ extension SettingsViewController
     
     override func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat
     {
+        if Section.allCases[indexPath.section] == .signingAccounts {
+            return self.signingAccounts.height(at: indexPath.row)
+        }
         if Section.allCases[indexPath.section] == .account && indexPath.row == 3 {
             return AccountVerificationRow.preferredHeight
         }
@@ -953,6 +976,9 @@ extension SettingsViewController
 
     override func tableView(_ tableView: UITableView, indentationLevelForRowAt indexPath: IndexPath) -> Int
     {
+        if Section.allCases[indexPath.section] == .signingAccounts {
+            return 0
+        }
         if Section.allCases[indexPath.section] == .account && indexPath.row == 3 {
             return 0
         }
@@ -973,6 +999,7 @@ extension SettingsViewController
         {
         case .signIn: return (self.activeTeam == nil) ? 1 : 0
         case .account: return (self.activeTeam == nil) ? 0 : (self.accountStatus == .completed ? 3 : 4)
+        case .signingAccounts: return self.activeTeam == nil ? 0 : self.signingAccounts.rowCount
         case .appRefresh: return AppRefreshRow.allCases.count
         case .advancedSettings: return AdvancedSettingsRow.allCases.count
         default: return super.tableView(tableView, numberOfRowsInSection: section.rawValue)
@@ -981,6 +1008,9 @@ extension SettingsViewController
     
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell
     {
+        if Section.allCases[indexPath.section] == .signingAccounts {
+            return self.signingAccounts.cell(in: tableView, at: indexPath.row)
+        }
         if Section.allCases[indexPath.section] == .account && indexPath.row == 3 {
             let cell = tableView.dequeueReusableCell(withIdentifier: AccountVerificationRow.reuseIdentifier) as? AccountVerificationRow
                 ?? AccountVerificationRow()
@@ -1014,8 +1044,8 @@ extension SettingsViewController
         switch section
         {
         case .signIn where self.activeTeam != nil: return nil
-        case .account where self.activeTeam == nil: return nil
-        case .signIn, .account, .patreon, .display, .appRefresh, .techyThings, .credits, .advancedSettings, .betaTesting, .diagnostics:
+        case .account where self.activeTeam == nil, .signingAccounts where self.activeTeam == nil: return nil
+        case .signIn, .account, .signingAccounts, .patreon, .display, .appRefresh, .techyThings, .credits, .advancedSettings, .betaTesting, .diagnostics:
             let headerView = tableView.dequeueReusableHeaderFooterView(withIdentifier: "HeaderFooterView") as! SettingsHeaderFooterView
             self.prepare(headerView, for: section, isHeader: true)
             return headerView
@@ -1030,7 +1060,8 @@ extension SettingsViewController
         switch section
         {
         case .signIn where self.activeTeam != nil: return nil
-        case .signIn, .patreon, .display, .appRefresh, .techyThings, .betaTesting:
+        case .signingAccounts where self.activeTeam == nil: return nil
+        case .signIn, .signingAccounts, .patreon, .display, .appRefresh, .techyThings, .betaTesting:
             let footerView = tableView.dequeueReusableHeaderFooterView(withIdentifier: "HeaderFooterView") as! SettingsHeaderFooterView
             self.prepare(footerView, for: section, isHeader: false)
             return footerView
@@ -1045,8 +1076,8 @@ extension SettingsViewController
         switch section
         {
         case .signIn where self.activeTeam != nil: return 1.0
-        case .account where self.activeTeam == nil: return 1.0
-        case .signIn, .account, .patreon, .display, .appRefresh, .techyThings, .credits, .advancedSettings, .betaTesting, .diagnostics:
+        case .account where self.activeTeam == nil, .signingAccounts where self.activeTeam == nil: return 1.0
+        case .signIn, .account, .signingAccounts, .patreon, .display, .appRefresh, .techyThings, .credits, .advancedSettings, .betaTesting, .diagnostics:
             let height = self.preferredHeight(for: self.prototypeHeaderFooterView, in: section, isHeader: true)
             return height
             
@@ -1060,8 +1091,8 @@ extension SettingsViewController
         switch section
         {
         case .signIn where self.activeTeam != nil: return 1.0
-        case .account where self.activeTeam == nil: return 1.0            
-        case .signIn, .patreon, .display, .appRefresh, .techyThings, .betaTesting:
+        case .account where self.activeTeam == nil, .signingAccounts where self.activeTeam == nil: return 1.0
+        case .signIn, .signingAccounts, .patreon, .display, .appRefresh, .techyThings, .betaTesting:
             let height = self.preferredHeight(for: self.prototypeHeaderFooterView, in: section, isHeader: false)
             return height
             
@@ -1084,6 +1115,9 @@ extension SettingsViewController
                 tableView.deselectRow(at: indexPath, animated: true)
                 self.resolvePendingAccountActions()
             }
+        case .signingAccounts:
+            tableView.deselectRow(at: indexPath, animated: true)
+            self.signingAccounts.select(row: indexPath.row)
         case .appRefresh:
             let row = AppRefreshRow.allCases[indexPath.row]
             switch row

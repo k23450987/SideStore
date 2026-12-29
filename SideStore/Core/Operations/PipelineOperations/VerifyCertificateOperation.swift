@@ -29,7 +29,7 @@ final class VerifyCertificateOperation: BasePipelineOperation<InstallAppOperatio
         try await super.executePreconditionCheck(parentProgress: parentProgress)
         self.setProgress(10)
         
-        let team = try await AuthManager.shared.getAuthenticatedTeam()
+        let team = self.context.signer.team
         
         let bundleID = self.context.targetBundleIdentifier
         let (appName, installedAppSerial, initialStatus) = await self.fetchInstalledAppInitialState(bundleID: bundleID)
@@ -37,7 +37,9 @@ final class VerifyCertificateOperation: BasePipelineOperation<InstallAppOperatio
         
         do {
             // 2. Obtain active portal certificates directly from Apple Developer Portal
-            let portalCertificates = try await DeveloperPortalProxy.shared.fetchCertificates(team: team)
+            let portalCertificates = try await TaskChainCoalescer.shared.coalesce(key: "verify_certificates_\(team.identifier)") {
+                try await self.context.signer.portal.fetchCertificates(team: team)
+            }
             
             self.setProgress(30)
             
@@ -54,6 +56,11 @@ final class VerifyCertificateOperation: BasePipelineOperation<InstallAppOperatio
               • willResign                   : \(self.willResign)
             """)
             
+            if context.signer.isAdditional {
+                guard let serial = signingCertificateSerial, portalCertificateSerials.contains(serial) else {
+                    throw SigningAccountError.changedCertificate
+                }
+            }
             if !willResign {
                 debugLog("[VerifyCertificateOperation] Running in verification-only mode (!willResign) for '\(appName)'...")
                 
@@ -64,6 +71,9 @@ final class VerifyCertificateOperation: BasePipelineOperation<InstallAppOperatio
                     throw OperationError.invalidParameters("Could not locate signing certificate for '\(appName)'.")
                 }
                 
+                if context.signer.isAdditional && lastSigningCert.serialNumber != signingCertificateSerial {
+                    throw SigningAccountError.changedCertificate
+                }
                 let result = await validateCertificate(lastSigningCert, portalCertificateSerials: portalCertificateSerials, signingCertificateSerial: signingCertificateSerial)
                 finalStatus = result
                 self.context.targetCertStatus = result
@@ -87,6 +97,14 @@ final class VerifyCertificateOperation: BasePipelineOperation<InstallAppOperatio
             await self.persistStateIfChanged(bundleID: bundleID, status: finalStatus, initialStatus: initialStatus)
             self.setProgress(100)
         } catch {
+            if let id = context.signer.additionalID, let portalError = error as? DeveloperPortalError {
+                switch portalError {
+                case .incorrectCredentials, .requiresTwoFactorAuthentication, .accountRepairRequired:
+                    try? SigningVault.disconnect(id)
+                    throw SigningAccountError.reconnect
+                default: break
+                }
+            }
             await self.persistStateIfChanged(bundleID: bundleID, status: finalStatus, initialStatus: initialStatus)
             throw error
         }
@@ -169,7 +187,7 @@ final class VerifyCertificateOperation: BasePipelineOperation<InstallAppOperatio
         var activeTeamID: String? = nil
         var isCustomCertActive = false
         
-        if let activeCert = CertificateManager.shared.activeCertificate?.certificate,
+        if let activeCert = context.activeSigningCertificate,
            let data = activeCert.data {
                 let details = parseCertificate(derData: data)
                 let belongsToAuthenticatedTeam = details.subject.contains(team.identifier) || details.issuer.contains(team.identifier)

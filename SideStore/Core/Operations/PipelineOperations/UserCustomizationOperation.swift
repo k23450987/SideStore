@@ -36,7 +36,7 @@ final class UserCustomizationOperation: BasePipelineOperation<InstallAppOperatio
         }
 
         if UserDefaults.standard.customizeInfoPlist {
-            let authTeam = try await AuthManager.shared.getAuthenticatedTeam()
+            let authTeam = self.context.signer.team
             let teamID = authTeam.identifier
             debugLog("[UserCustomizationOperation] targetBundleIdentifier='\(context.targetBundleIdentifier)', authTeamID='\(teamID)', appendTeamID=\(context.appendTeamID)")
             guard !teamID.isEmpty else {
@@ -127,7 +127,7 @@ final class UserCustomizationOperation: BasePipelineOperation<InstallAppOperatio
             let initialBundleID = context.targetBundleIdentifier
             self.setProgress(40)
             
-            guard let result = try await handler.resolveBundleIDOverride(initialBundleID: initialBundleID) else {
+            guard let result = try await handler.resolveBundleIDOverride(initialBundleID: initialBundleID, teamID: context.signer.team.identifier) else {
                 throw OperationError.cancelled
             }
             
@@ -140,7 +140,7 @@ final class UserCustomizationOperation: BasePipelineOperation<InstallAppOperatio
         }
 
         if UserDefaults.standard.customizeEntitlements {
-            let authTeam = try await AuthManager.shared.getAuthenticatedTeam()
+            let authTeam = self.context.signer.team
             let mainTargetID = context.targetBundleIdentifier
             self.setProgress(70)
 
@@ -217,7 +217,7 @@ final class UserCustomizationOperation: BasePipelineOperation<InstallAppOperatio
             }
         }
 
-        if UserDefaults.standard.customizeProvisioningProfile {
+        if UserDefaults.standard.customizeProvisioningProfile && !context.signer.isAdditional {
             self.setProgress(95)
             let effectiveBundleID = context.customBundleIdentifier ?? context.targetBundleIdentifier
             let choice = try await handler.resolveProvisioningProfileCustomization(
