@@ -41,6 +41,7 @@ struct SigningAccountTests {
         precondition(restored == directory)
         try exerciseTeamSelectionAndStatus(restored)
         try exerciseAppIDs(restored)
+        exerciseInstalledAppSummaries()
         let corrupt = SigningDirectory(primary: ids[0], additional: [ids[0]])
         expect(.invalidDirectory) { try corrupt.validate() }
 
@@ -110,6 +111,30 @@ struct SigningAccountTests {
         try await exerciseSessions(directory.accounts)
         try await exerciseDeviceAccess(directory.accounts)
         print("Signing accounts passed: 5-account cap, reconnect, ownership, legacy data, profile checks, mixed cellular batches and isolated sessions")
+    }
+
+    static func exerciseInstalledAppSummaries() {
+        let labels = SigningAppSummary.accountLabels(for: [
+            "a": "a.long.address+cn@example.org",
+            "b": "test@example.org",
+            "c": "Test@example.net",
+            "d": "primary@example.org"
+        ])
+        precondition(labels["a"] == "a.long.address+cn")
+        precondition(labels["b"] == "test@example.org" && labels["c"] == "Test@example.net")
+        precondition(labels["d"] == "primary@example.org")
+        precondition(SigningAppSummary.accountLabels(for: ["b": "test@example.org"])["b"] == "test")
+
+        let version = "0.7.0-20261229.27+7a743b8"
+        let primary = SigningAppSummary(account: "Primary", version: version, isSideStore: true, appIDCount: 2)
+        precondition(primary.account == "Primary" && primary.version == "v0.7.0 (27)" && primary.appIDs == "2 App IDs")
+        let other = SigningAppSummary(account: labels["a"]!, version: "v2.3.1", isSideStore: false, appIDCount: 1)
+        precondition(other.account == "a.long.address+cn" && other.version == "v2.3.1" && other.appIDs == "1 App ID")
+        let custom = SigningAppSummary(account: "Primary", version: version, isSideStore: false, appIDCount: 3)
+        precondition(custom.version == "v" + version && custom.appIDs == "3 App IDs")
+        let beta = SigningAppSummary(account: "Primary", version: "0.7.0-beta.2", isSideStore: true, appIDCount: 2)
+        precondition(beta.version == "v0.7.0-beta.2")
+        print("Installed app summaries passed: account names, personal builds and App ID counts.")
     }
 
     static func exerciseTeamSelectionAndStatus(_ directory: SigningDirectory) throws {

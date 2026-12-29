@@ -1,6 +1,8 @@
+"%d App IDs" = "%d App IDs";
 "%d remaining" = "%d remaining";
 "%d signing accounts" = "%d signing accounts";
 "1 app" = "1 app";
+"1 App ID" = "1 App ID";
 "A signing or refresh operation is already in progress. Try again when it finishes." = "A signing or refresh operation is already in progress. Try again when it finishes.";
 "Add Apple Account" = "Add Apple Account";
 "Additional" = "Additional";

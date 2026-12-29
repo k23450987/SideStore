@@ -21,6 +21,7 @@
                 <outlet property="sourceIconImageView" destination="dku-SJ-aay" id="rA0-y1-dIb"/>
                 <outlet property="stackView" destination="d1T-UD-gWG" id="E7N-Zb-lm1"/>
                 <outlet property="subtitleLabel" destination="oN5-vu-Dnw" id="gA4-iJ-Tix"/>
+                <outlet property="textStackView" destination="caL-vN-Svn" id="RCk-m7-Zfs"/>
                 <outlet property="titleLabel" destination="mFe-zJ-eva" id="2OH-f8-cid"/>
                 <outlet property="vibrancyView" destination="fC4-1V-iMn" id="PXE-2B-A7w"/>
             </connections>

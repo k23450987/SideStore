@@ -10,8 +10,12 @@
 
 final class InstalledAppCollectionViewCell: UICollectionViewCell
 {
+    static let cardHeight: CGFloat = 94
     var bundleIdentifier: String?
     private(set) var deactivateBadge: UIView?
+    private let accountLabel = UILabel()
+    private let versionLabel = UILabel()
+    private let appIDsLabel = UILabel()
     
     @IBOutlet var bannerView: AppBannerView!
     
@@ -21,6 +25,8 @@ final class InstalledAppCollectionViewCell: UICollectionViewCell
         
         self.contentView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         self.contentView.preservesSuperviewLayoutMargins = true
+
+        setupSubtitle()
         
         let deactivateBadge = UIView()
         deactivateBadge.translatesAutoresizingMaskIntoConstraints = false
@@ -49,6 +55,54 @@ final class InstalledAppCollectionViewCell: UICollectionViewCell
         ])
         
         self.deactivateBadge = deactivateBadge
+    }
+
+    private func setupSubtitle()
+    {
+        let person = UIImageView(image: UIImage(systemName: "person.crop.circle",
+                                               withConfiguration: UIImage.SymbolConfiguration(pointSize: 13)))
+        person.tintColor = .secondaryLabel
+        person.setContentCompressionResistancePriority(.required, for: .horizontal)
+        accountLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        accountLabel.textColor = .secondaryLabel
+        accountLabel.lineBreakMode = .byTruncatingMiddle
+        accountLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let account = UIStackView(arrangedSubviews: [person, accountLabel])
+        account.alignment = .center
+        account.spacing = 4
+
+        versionLabel.font = .systemFont(ofSize: 12)
+        versionLabel.textColor = .secondaryLabel
+        versionLabel.lineBreakMode = .byTruncatingMiddle
+        versionLabel.adjustsFontSizeToFitWidth = true
+        versionLabel.minimumScaleFactor = 0.85
+        versionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        appIDsLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        appIDsLabel.textColor = .secondaryLabel
+        appIDsLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        let badge = UIStackView(arrangedSubviews: [appIDsLabel])
+        badge.isLayoutMarginsRelativeArrangement = true
+        badge.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 2, leading: 5, bottom: 2, trailing: 5)
+        badge.backgroundColor = UIColor.secondarySystemGroupedBackground.withAlphaComponent(0.65)
+        badge.layer.cornerRadius = 6
+
+        let metadata = UIStackView(arrangedSubviews: [versionLabel, badge])
+        metadata.alignment = .center
+        metadata.spacing = 7
+        let subtitle = UIStackView(arrangedSubviews: [account, metadata])
+        subtitle.axis = .vertical
+        subtitle.alignment = .leading
+        subtitle.spacing = 3
+        bannerView.installSubtitleView(subtitle)
+    }
+
+    func showSummary(_ summary: SigningAppSummary)
+    {
+        accountLabel.text = summary.account
+        versionLabel.text = summary.version
+        appIDsLabel.text = summary.appIDs
+        bannerView.accessibilityValue = [summary.account, summary.version, summary.appIDs].joined(separator: ", ")
     }
     
     override func prepareForReuse() {

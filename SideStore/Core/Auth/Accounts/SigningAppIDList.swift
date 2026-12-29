@@ -53,3 +53,35 @@ extension SigningDirectory {
         return [selected]
     }
 }
+
+/// Presentation only. Never use the abbreviated address to select a signing account.
+struct SigningAppSummary {
+    let account: String
+    let version: String
+    let appIDs: String
+
+    init(account: String, version: String, isSideStore: Bool, appIDCount: Int) {
+        self.account = account
+        // Personal builds use <version>-<YYYYMMDD>.<run>+<commit>.
+        let short = isSideStore ? version.replacingOccurrences(
+            of: #"^([0-9]+(?:[.][0-9]+)*)-[0-9]{8}[.]([0-9]+)[+][0-9a-fA-F]+$"#,
+            with: "$1 ($2)", options: .regularExpression
+        ) : version
+        self.version = short.lowercased().hasPrefix("v") ? short : "v" + short
+        self.appIDs = appIDCount == 1 ? signingText("1 App ID") : String(format: signingText("%d App IDs"), appIDCount)
+    }
+
+    static func accountLabels(for emails: [String: String]) -> [String: String] {
+        let names = emails.mapValues { String($0.prefix { $0 != "@" }) }
+        let groups = Dictionary(grouping: names.values, by: { $0.lowercased() })
+        var labels = emails
+        for (id, name) in names {
+            // Keep the domain if shortening would make two accounts look identical.
+            if !name.isEmpty, name.caseInsensitiveCompare(signingText("Primary")) != .orderedSame,
+               groups[name.lowercased()]?.count == 1 {
+                labels[id] = name
+            }
+        }
+        return labels
+    }
+}

@@ -40,7 +40,7 @@ with zipfile.ZipFile(sys.argv[1]) as ipa:
     assert {'Signing Accounts', 'Add Apple Account', 'Choose Signing Account', 'View App IDs',
             'Login Primary', 'Primary Account', 'Additional Accounts', 'Additional Account',
             'Connected', 'Verification Failed', 'Sign In Required', 'Sign Out All Accounts',
-            'Sign In Again'} <= strings.keys()
+            'Sign In Again', '1 App ID', '%d App IDs'} <= strings.keys()
     assert 'Use SideStore Identity' not in strings and b'Use SideStore Identity' not in executable
     assert any('(-20970)' in message and 'Avoid repeated attempts' in message for message in strings.values())
     assert all(key == value for key, value in strings.items())

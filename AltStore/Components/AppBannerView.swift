@@ -72,9 +72,32 @@ class AppBannerView: NibView
     
     @IBOutlet private var vibrancyView: UIVisualEffectView!
     @IBOutlet private var stackView: UIStackView!
+    @IBOutlet private var textStackView: UIStackView!
     @IBOutlet private var accessibilityView: UIView!
     
     @IBOutlet private var iconImageViewHeightConstraint: NSLayoutConstraint!
+    private var hasCustomSubtitle = false
+
+    // Installed cells supply their own two-line subtitle. Other banners keep the nib's developer label.
+    func installSubtitleView(_ view: UIView)
+    {
+        self.hasCustomSubtitle = true
+        self.vibrancyView.isHidden = true
+        self.textStackView.addArrangedSubview(view)
+    }
+
+    override func layoutSubviews()
+    {
+        if self.hasCustomSubtitle {
+            let compact = self.bounds.width < 330
+            let iconHeight: CGFloat = compact ? 46 : 56
+            if self.iconImageViewHeightConstraint.constant != iconHeight {
+                self.iconImageViewHeightConstraint.constant = iconHeight
+                self.stackView.spacing = compact ? 7 : 11
+            }
+        }
+        super.layoutSubviews()
+    }
     
     override init(frame: CGRect)
     {
@@ -168,7 +191,11 @@ extension AppBannerView
         self.titleLabel.text = app.name // Don't use values.name since that already includes "beta".
         self.betaBadgeView.isHidden = !values.isBeta
 
-        if let developerName = values.developerName
+        if self.hasCustomSubtitle
+        {
+            self.accessibilityLabel = values.name
+        }
+        else if let developerName = values.developerName
         {
             self.subtitleLabel.text = developerName
             self.accessibilityLabel = String(format: NSLocalizedString("%@ by %@", comment: ""), values.name, developerName)
@@ -379,7 +406,9 @@ private extension AppBannerView
         case .app:
             self.directionalLayoutMargins.trailing = self.stackView.directionalLayoutMargins.trailing
             
-            self.iconImageViewHeightConstraint.constant = 60
+            if !self.hasCustomSubtitle {
+                self.iconImageViewHeightConstraint.constant = 60
+            }
             self.iconImageView.style = .icon
             
             self.titleLabel.textColor = .label

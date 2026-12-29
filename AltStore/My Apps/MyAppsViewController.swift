@@ -67,7 +67,7 @@ class MyAppsViewController: UICollectionViewController
     
     // Cache
     private var cachedUpdateSizes = [String: CGSize]()
-    private lazy var accountSizingBanner = AppBannerView(frame: .zero)
+    private var signingAccountLabels = [String: String]()
     
     private var activeTeam: ALTTeam?
     
@@ -161,6 +161,7 @@ class MyAppsViewController: UICollectionViewController
     override func viewIsAppearing(_ animated: Bool)
     {
         super.viewIsAppearing(animated)
+        self.reloadSigningAccountLabels()
         
         Task { @MainActor [weak self] in
             guard let self = self else { return }
@@ -456,7 +457,7 @@ private extension MyAppsViewController
     func makeActiveAppsDataSource() -> FetchedResultsCollectionViewPrefetchingDataSource<InstalledApp, UIImage>
     {
         let fetchRequest = InstalledApp.activeAppsFetchRequest()
-        fetchRequest.relationshipKeyPathsForPrefetching = [#keyPath(InstalledApp.storeApp)]
+        fetchRequest.relationshipKeyPathsForPrefetching = [#keyPath(InstalledApp.storeApp), #keyPath(InstalledApp.appExtensions)]
         fetchRequest.sortDescriptors = [NSSortDescriptor(keyPath: \InstalledApp.expirationDate, ascending: true),
                                         NSSortDescriptor(keyPath: \InstalledApp.refreshedDate, ascending: false),
                                         NSSortDescriptor(keyPath: \InstalledApp.name, ascending: true)]
@@ -492,7 +493,7 @@ private extension MyAppsViewController
             cell.bannerView.button.configure(for: installedApp)
             cell.bannerView.button.isIndicatingActivity = false
             cell.bannerView.configure(for: installedApp, action: .custom(cell.bannerView.button.title(for: .normal) ?? ""))
-            self.showSigningAccount(for: installedApp, in: cell.bannerView)
+            cell.showSummary(self.summary(for: installedApp))
             
             if cell.bundleIdentifier != installedApp.bundleIdentifier
             {
@@ -548,7 +549,7 @@ private extension MyAppsViewController
     func makeInactiveAppsDataSource() -> FetchedResultsCollectionViewPrefetchingDataSource<InstalledApp, UIImage>
     {
         let fetchRequest = InstalledApp.fetchRequest() as NSFetchRequest<InstalledApp>
-        fetchRequest.relationshipKeyPathsForPrefetching = [#keyPath(InstalledApp.storeApp)]
+        fetchRequest.relationshipKeyPathsForPrefetching = [#keyPath(InstalledApp.storeApp), #keyPath(InstalledApp.appExtensions)]
         fetchRequest.predicate = NSPredicate(format: "%K == NO", #keyPath(InstalledApp.isActive))
         fetchRequest.sortDescriptors = [NSSortDescriptor(keyPath: \InstalledApp.expirationDate, ascending: true),
                                         NSSortDescriptor(keyPath: \InstalledApp.refreshedDate, ascending: false),
@@ -580,7 +581,7 @@ private extension MyAppsViewController
             
             cell.bannerView.button.isIndicatingActivity = false
             cell.bannerView.configure(for: installedApp, action: .custom(NSLocalizedString("ACTIVATE", comment: "")))
-            self.showSigningAccount(for: installedApp, in: cell.bannerView)
+            cell.showSummary(self.summary(for: installedApp))
             
             cell.bannerView.button.tintColor = tintColor
             cell.bannerView.button.removeTarget(self, action: nil, for: .primaryActionTriggered)
@@ -695,37 +696,31 @@ private extension MyAppsViewController
         return (try? directory.owner(of: app)) != directory.primary
     }
 
-    func showSigningAccount(for app: InstalledApp, in banner: AppBannerView) {
-        let additional = usesAdditionalAccount(app)
-        // Cells are reused between primary, secondary and single-account apps.
-        banner.subtitleLabel.numberOfLines = additional ? 0 : 1
-        banner.subtitleLabel.adjustsFontSizeToFitWidth = !additional
-        banner.subtitleLabel.lineBreakMode = additional ? .byCharWrapping : .byTruncatingTail
-        guard SigningAccounts.configured else { return }
-        let owner: String
-        if !additional {
-            owner = signingText("Primary")
-        } else {
-            owner = app.team?.account?.appleID ?? signingText("Check signing account")
+    private func reloadSigningAccountLabels() {
+        signingAccountLabels.removeAll()
+        guard let directory = try? SigningAccounts.savedDirectory(), !directory.additional.isEmpty else { return }
+        let predicate = NSPredicate(format: "%K IN %@", #keyPath(Account.identifier), directory.additional.map(\.accountID))
+        let accounts = Account.all(satisfying: predicate, in: DatabaseManager.shared.viewContext)
+        var emails = [String: String]()
+        for account in accounts where !account.appleID.isEmpty {
+            emails[account.identifier] = account.appleID
         }
-        let subtitle = banner.subtitleLabel.text ?? ""
-        banner.subtitleLabel.text = [owner, subtitle].filter { !$0.isEmpty }.joined(separator: additional ? "\n" : " · ")
-        banner.accessibilityLabel = [banner.accessibilityLabel, owner].compactMap { $0 }.joined(separator: ", ")
+        signingAccountLabels = SigningAppSummary.accountLabels(for: emails)
     }
 
-    func signingBannerHeight(for app: InstalledApp, width: CGFloat) -> CGFloat {
-        guard usesAdditionalAccount(app) else { return 88 }
-        let banner = accountSizingBanner
-        banner.button.resetDisplayState()
-        if app.isActive { banner.button.configure(for: app) }
-        let title = app.isActive ? (banner.button.title(for: .normal) ?? "") : NSLocalizedString("ACTIVATE", comment: "")
-        banner.configure(for: app, action: .custom(title), showSourceIcon: false)
-        showSigningAccount(for: app, in: banner)
-        let margins = view.layoutMargins
-        let size = CGSize(width: max(1, width - margins.left - margins.right), height: 0)
-        let fit = banner.systemLayoutSizeFitting(size, withHorizontalFittingPriority: .required,
-                                                verticalFittingPriority: .fittingSizeLevel)
-        return max(88, ceil(fit.height))
+    private func summary(for app: InstalledApp) -> SigningAppSummary {
+        let isSideStore = app.bundleIdentifier.isAltStoreAppID
+        let account: String
+        if isSideStore || !SigningAccounts.configured {
+            account = signingText("Primary")
+        } else if let directory = try? SigningAccounts.savedDirectory(), let owner = try? directory.owner(of: app) {
+            account = owner == directory.primary
+                ? signingText("Primary")
+                : signingAccountLabels[owner.accountID] ?? signingText("Check signing account")
+        } else {
+            account = signingText("Check signing account")
+        }
+        return SigningAppSummary(account: account, version: app.version, isSideStore: isSideStore, appIDCount: app.appIDCount)
     }
 
     func fetchAppIDs()
@@ -2516,9 +2511,7 @@ extension MyAppsViewController: UICollectionViewDelegateFlowLayout
             return size
             
         case .activeApps, .inactiveApps:
-            let width = collectionView.bounds.width
-            let app = self.dataSource.item(at: indexPath)
-            return CGSize(width: width, height: signingBannerHeight(for: app, width: width))
+            return CGSize(width: collectionView.bounds.width, height: InstalledAppCollectionViewCell.cardHeight)
         }
     }
     
