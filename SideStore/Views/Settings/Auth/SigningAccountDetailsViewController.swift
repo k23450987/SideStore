@@ -103,9 +103,9 @@ final class SigningAccountDetailsViewController: UITableViewController {
 
     func refreshStatus() {
         guard isViewLoaded else { return }
-        let type = account.team.type == .free ? account.team.type.localizedDescription : account.team.type.displayName
         var info: [Row] = [.identity, .value(signingText("Name"), account.team.name),
-                           .value(signingText("Type"), type), .value(signingText("Team ID"), account.id.teamID)]
+                           .value(signingText("Type"), account.accountTypeLabel),
+                           .value(signingText("Team ID"), account.id.teamID)]
         if account.connected { info.append(.appIDs) }
         sections = [Section(rows: info)]
         if !account.apps.isEmpty {

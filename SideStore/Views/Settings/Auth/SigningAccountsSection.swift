@@ -1,6 +1,12 @@
 import UIKit
 import SideSign
 
+extension SigningAccountInfo {
+    var accountTypeLabel: String {
+        team.type == .free ? team.type.localizedDescription : team.type.displayName
+    }
+}
+
 /// One pinned primary row and up to four additional rows share the same snapshot.
 @MainActor
 final class SigningAccountsSection {
@@ -84,10 +90,9 @@ final class SigningAccountsSection {
             let account = accounts[index]
             let status = account.status
             let pending = primary && settings?.primarySetupPending == true && status == .connected
-            let type = primary && account.team.type == .free ? account.team.type.localizedDescription : account.team.type.displayName
             let count = account.apps.count == 1 ? signingText("1 app") : "\(account.apps.count) " + signingText("apps")
             let message = pending ? signingText("Finish Setup") : status.title
-            cell.configure(title: account.email, detail: [type, message, count].joined(separator: " · "),
+            cell.configure(title: account.email, detail: [account.accountTypeLabel, message, count].joined(separator: " · "),
                            icon: "chevron.forward", warning: pending || status == .signInRequired || status == .verificationFailed)
         } else {
             cell.configure(title: signingText("Add Apple Account"), detail: nil, icon: "plus.circle")
