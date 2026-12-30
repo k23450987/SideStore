@@ -19,16 +19,17 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
     weak var handler: CertificateProvisioningHandler?
     let skipCertificateProvisioning: Bool
     private(set) var portalCertificates: [ALTX509Certificate]?
+    private(set) var pendingCertificate: ActiveSigningCertificate?
     
     init(handler: CertificateProvisioningHandler? = nil, skipCertificateProvisioning: Bool = false) {
         self.handler = handler
         self.skipCertificateProvisioning = skipCertificateProvisioning
     }
     
-    func resolveCertificate(for team: ALTTeam) async throws -> ALTCertificate? {
+    func resolveCertificate(for team: ALTTeam, portal: DeveloperPortalProxy = .shared) async throws -> ALTCertificate? {
         while true {
             do {
-                return try await self.performCertificateResolution(for: team)
+                return try await self.performCertificateResolution(for: team, portal: portal)
             } catch {
                 if let handler = self.handler {
                     let decision = await handler.resolveProvisioningError(error)
@@ -47,7 +48,7 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
         }
     }
     
-    private func performCertificateResolution(for team: ALTTeam) async throws -> ALTCertificate? {
+    private func performCertificateResolution(for team: ALTTeam, portal: DeveloperPortalProxy) async throws -> ALTCertificate? {
         let activeCert = CertificateManager.shared.activeCertificate?.certificate
         let isCustomCert = activeCert?.data.map { data in
             let details = parseCertificate(derData: data)
@@ -60,8 +61,13 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
         } else if self.skipCertificateProvisioning {
             return activeCert
         } else {
-            let certificate = try await self.fetchCertificate(for: team)
-            try CertificateManager.shared.setActiveCertificate(certificate)
+            let certificate = try await self.fetchCertificate(for: team, portal: portal)
+            if portal === DeveloperPortalProxy.shared {
+                try CertificateManager.shared.setActiveCertificate(certificate)
+            } else {
+                // A cancelled primary reconnect must not replace the active certificate.
+                pendingCertificate = try CertificateManager.shared.prepareActiveCertificate(certificate)
+            }
             return certificate
         }
     }
@@ -75,8 +81,8 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
         return fetched
     }
     
-    private func fetchCertificate(for team: ALTTeam) async throws -> ALTCertificate {
-        let portalCertificates = try await DeveloperPortalProxy.shared.fetchCertificates(team: team)
+    private func fetchCertificate(for team: ALTTeam, portal: DeveloperPortalProxy) async throws -> ALTCertificate {
+        let portalCertificates = try await portal.fetchCertificates(team: team)
         self.portalCertificates = portalCertificates
         
         let mainBundleCertSerial = Bundle.main.object(forInfoDictionaryKey: Bundle.Info.certificateID) as? String
@@ -105,9 +111,9 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
         }
         
         if portalCertificates.isEmpty {
-            return try await self.requestCertificate(for: team)
+            return try await self.requestCertificate(for: team, portal: portal)
         } else {
-            return try await self.replaceCertificate(portalCertificates: portalCertificates, for: team)
+            return try await self.replaceCertificate(portalCertificates: portalCertificates, for: team, portal: portal)
         }
     }
     
@@ -155,7 +161,7 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
             
             // Do not lose a newly issued private key if a secondary account's
             // follow-up list request fails after Apple accepts the CSR.
-            if portal !== DeveloperPortalProxy.shared { return newPortalCertificate }
+            if portal.isAdditionalAccount { return newPortalCertificate }
             let portalCertificates = try await portal.fetchCertificates(team: team)
             self.portalCertificates = portalCertificates
 
@@ -189,7 +195,7 @@ final class CertificateProvisioningFlow: @unchecked Sendable {
         if let handler = self.handler {
             debugLog("[CertificateProvisioningFlow] replaceCertificate: Presenting revoke alert for \(iosCertificates.count) iOS Development cert(s)...")
             let action = try await handler.resolveRevocation(certificates: iosCertificates, teamType: team.type,
-                additionalTeamID: portal === DeveloperPortalProxy.shared ? nil : team.identifier)
+                additionalTeamID: portal.isAdditionalAccount ? team.identifier : nil)
             debugLog("[CertificateProvisioningFlow] replaceCertificate: User action was \(action)")
             switch action {
             case .keepExisting:

@@ -149,6 +149,13 @@ struct SigningAccountTests {
         expect(.unsupportedTeam) { try choose([]) }
         expect(.wrongAccount) { try choose(["other"], reconnect: owner) }
         expect(.wrongAccount) { try choose([directory.primary.teamID], reconnect: directory.primary) }
+        let primary = directory.primary
+        let reconnect = try SigningTeamSelection.choose(accountID: primary.accountID,
+                                                         teamIDs: ["other", primary.teamID], reconnecting: primary)
+        precondition(reconnect == .use(primary.teamID))
+        expect(.wrongAccount) {
+            try SigningTeamSelection.choose(accountID: primary.accountID, teamIDs: ["other"], reconnecting: primary)
+        }
 
         let registry = SigningSessionChecks()
         for id in directory.accounts {

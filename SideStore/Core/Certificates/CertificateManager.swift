@@ -86,22 +86,23 @@ public final class CertificateManager: @unchecked Sendable {
         return serialNumber
     }
 
-    /// Sets active signing certificate in memory cache, encrypts and persists to Keychain.
+    /// Complete the throwing export step before changing the active account.
+    func prepareActiveCertificate(_ cert: ALTCertificate) throws -> ActiveSigningCertificate {
+        let password = getPassword(for: cert)
+        let p12Data = try Self.convert(cert, password: password)
+        return ActiveSigningCertificate(certificate: cert, p12Data: p12Data, password: password)
+    }
+
+    func activate(_ prepared: ActiveSigningCertificate) {
+        Keychain.shared.signingCertificate = prepared.p12Data
+        Keychain.shared.signingCertificatePassword = prepared.password
+        saveCertificate(prepared.certificate)
+        activeCertificate = prepared
+    }
+
     public func setActiveCertificate(_ cert: ALTCertificate?) throws {
-        if let cert = cert {
-            do {
-                let password = getPassword(for: cert)
-                let p12Data = try Self.convert(cert, password: password)
-                Keychain.shared.signingCertificate = p12Data
-                Keychain.shared.signingCertificatePassword = password
-                saveCertificate(cert)
-                let active = ActiveSigningCertificate(certificate: cert, p12Data: p12Data, password: password)
-                self.activeCertificate = active
-                debugLog("[CertificateManager] setActiveCertificate: Successfully stored certificate (serial: \(cert.serialNumber)).")
-            } catch {
-                debugLog("[CertificateManager] setActiveCertificate failed to export/encrypt certificate: \(error)")
-                throw error
-            }
+        if let cert {
+            activate(try prepareActiveCertificate(cert))
         } else {
             self.activeCertificate = nil
             Keychain.shared.clearCertificates()

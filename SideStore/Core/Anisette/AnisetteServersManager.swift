@@ -93,7 +93,7 @@ public actor AnisetteServersManager {
         return items
     }
 
-    public func saveLocalServers(_ items: [AnisetteServerItem]) {
+    public func saveLocalServers(_ items: [AnisetteServerItem], updateSelection: Bool = true) {
         inMemoryServersCache = items
 
         let encoder = Foundation.JSONEncoder()
@@ -105,6 +105,7 @@ public actor AnisetteServersManager {
             try? data.write(to: privateBackupFileURL, options: .atomic)
         }
 
+        guard updateSelection else { return }
         let active = items.filter { !$0.isHidden }.map(\.address)
         let currentURL = UserDefaults.standard.menuAnisetteURL
         if !active.contains(currentURL), let first = active.first {
@@ -332,7 +333,7 @@ public actor AnisetteServersManager {
     // MARK: - Smart Syncing
 
     @discardableResult
-    public func syncWithRemote(sourceURLString: String? = nil, forceRemote: Bool = false) async throws -> [AnisetteServerItem] {
+    public func syncWithRemote(sourceURLString: String? = nil, forceRemote: Bool = false, updateSelection: Bool = true) async throws -> [AnisetteServerItem] {
         if isOfflineMode && !forceRemote {
             debugLog("[AnisetteServersManager] Background remote sync skipped because user is in Offline File Mode.")
             return loadLocalServers()
@@ -368,7 +369,7 @@ public actor AnisetteServersManager {
             mergedItems.append(AnisetteServerItem(name: newRemote.name, address: newRemote.address, isHidden: false))
         }
 
-        saveLocalServers(mergedItems)
+        saveLocalServers(mergedItems, updateSelection: updateSelection)
         return mergedItems
     }
 

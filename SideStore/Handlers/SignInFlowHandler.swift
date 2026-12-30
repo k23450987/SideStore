@@ -13,6 +13,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
     
     private weak var presentingViewController: UIViewController?
     private weak var presentedAuthVC: AuthenticationViewController?
+    @MainActor private(set) var isSignInCancelled = false
     
     private var credentialsContinuation: CheckedContinuation<(String, String), Error>?
     private var activeAuthCompletionHandler: ((Result<(ALTAccount, ALTAppleAPISession), Error>) -> Void)?
@@ -42,6 +43,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
     
     @MainActor
     func credentials() async throws -> (String, String) {
+        guard !isSignInCancelled else { throw CancellationError() }
         guard let presentingViewController = self.presentingViewController else {
             throw OperationError.invalidParameters("SignInFlowHandler: Cannot prompt for credentials because presentingViewController is nil")
         }
@@ -69,10 +71,12 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
             authVC.completionHandler = { [weak self] (result) in
                 guard let self = self else { return }
                 if result == nil {
-                    // Cancelled
+                    // The request may already be in flight without a credentials continuation.
+                    self.isSignInCancelled = true
+                    self.activeAuthCompletionHandler = nil
                     if let credsContinuation = self.credentialsContinuation {
                         self.credentialsContinuation = nil
-                        credsContinuation.resume(throwing: OperationError.cancelled)
+                        credsContinuation.resume(throwing: CancellationError())
                     }
                     self.presentedAuthVC = nil
                     
@@ -106,6 +110,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
     
     @MainActor
     func verificationCode(for request: TwoFactorRequest) async throws -> TwoFactorResponse {
+        guard !isSignInCancelled else { throw CancellationError() }
         guard self.isPresenterAvailable else {
             throw OperationError.invalidParameters("SignInFlowHandler: Cannot prompt for 2FA verification code because presenting view controller is unavailable")
         }
@@ -196,6 +201,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
 
     @MainActor
     func accountRepair(url: URL, message: String) async -> AccountRepairDecision {
+        guard !isSignInCancelled else { return .cancel }
         guard self.isPresenterAvailable else {
             return .cancel
         }
@@ -444,6 +450,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
     
     @MainActor
     func resolveRevocation(certificates: [ALTX509Certificate], teamType: ALTTeamType, additionalTeamID: String?) async throws -> RevokeDecision {
+        guard !isSignInCancelled else { throw CancellationError() }
         guard self.isPresenterAvailable else {
             throw OperationError.invalidParameters("SignInFlowHandler: Cannot resolve certificate revocation because presenting view controller is unavailable")
         }
@@ -521,6 +528,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
     
     @MainActor
     func resolveTeam(_ teams: [ALTTeam]) async throws -> ALTTeam {
+        guard !isSignInCancelled else { throw CancellationError() }
         guard self.isPresenterAvailable else {
             throw OperationError.invalidParameters("SignInFlowHandler: Cannot resolve team selection because presenting view controller is unavailable")
         }
@@ -557,6 +565,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
     
     @MainActor
     func resolveDeviceRegistrationErrors(_ error: Error) async -> ProvisioningErrorDecision {
+        guard !isSignInCancelled else { return .cancel }
         let title: String
         if error is OperationError {
             title = NSLocalizedString("Device Registration Error", comment: "")
@@ -614,6 +623,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
     
     @MainActor
     func resolveProvisioningError(_ error: Error) async -> ProvisioningErrorDecision {
+        guard !isSignInCancelled else { return .cancel }
         return await withCheckedContinuation { continuation in
             let alertController = UIAlertController(
                 title: NSLocalizedString("Developer Portal Error", comment: ""),
@@ -664,6 +674,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
     
     @MainActor
     func showCertificateSkipAcknowledgment() async {
+        guard !isSignInCancelled else { return }
         await withCheckedContinuation { continuation in
             let alertController = UIAlertController(
                 title: NSLocalizedString("Certificate Setup Skipped", comment: ""),
@@ -681,6 +692,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
 
     @MainActor
     func showDeviceRegistrationSkipAcknowledgment() async {
+        guard !isSignInCancelled else { return }
         await withCheckedContinuation { continuation in
             let alertController = UIAlertController(
                 title: NSLocalizedString("Device Registration Skipped", comment: ""),
@@ -731,6 +743,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
     @MainActor
     func complete() async {
         self.activeAuthCompletionHandler = nil
+        guard !self.navigationController.isBeingDismissed else { return }
         if self.navigationController.presentingViewController != nil {
             await withCheckedContinuation { continuation in
                 self.navigationController.dismiss(animated: true) { continuation.resume() }
@@ -761,6 +774,7 @@ class SignInFlowHandler: AnyObject, SignInHandler, AnisetteServerHandler {
 
     @MainActor
     func warnOutdatedAnisetteServer() async throws -> Bool {
+        guard !isSignInCancelled else { throw CancellationError() }
         guard let presenter = self.activePresenter else {
             throw OperationError.invalidParameters("SignInFlowHandler: Cannot show outdated anisette warning because presenting view controller is unavailable")
         }

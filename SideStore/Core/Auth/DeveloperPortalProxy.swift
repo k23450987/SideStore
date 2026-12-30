@@ -24,20 +24,27 @@ public class DeveloperPortalProxy {
         #endif
     }
     
-    private let accountScope: (team: ALTTeam, authorization: PortalAuthorization, sessionKey: String)?
+    private let accountScope: (team: ALTTeam, authorization: PortalAuthorization, sessionKey: String,
+                               signIn: AnisetteProvider.SignIn?)?
+    let isAdditionalAccount: Bool
 
-    fileprivate init() { accountScope = nil }
+    fileprivate init() {
+        accountScope = nil
+        isAdditionalAccount = false
+    }
 
-    init(team: ALTTeam, authorization: PortalAuthorization, generation: UUID = UUID()) {
+    init(team: ALTTeam, authorization: PortalAuthorization, generation: UUID = UUID(),
+         signIn: AnisetteProvider.SignIn? = nil, isAdditionalAccount: Bool = true) {
         // A reconnect must not join a pending status check from the previous login.
         let key = SigningAccountID.sessionKey(teamID: team.identifier, generation: generation)
-        accountScope = (team, authorization, key)
+        accountScope = (team, authorization, key, signIn)
+        self.isAdditionalAccount = isAdditionalAccount
     }
     
     private func getSession() async throws -> ALTAppleAPISession {
         if let scope = accountScope {
             return try await TaskChainCoalescer.shared.coalesce(key: scope.sessionKey) {
-                try await scope.authorization.session()
+                try await scope.authorization.session(signIn: scope.signIn)
             }
         }
         return try await AuthManager.shared.getAuthenticatedSession()
@@ -270,14 +277,15 @@ class DeveloperPortalProxyWithAuth: DeveloperPortalProxy {
                 anisetteData: ALTAnisetteData, 
                 xcodeVersion: String, 
                 machinePassword: String? = nil,
-                useSideStoreIdentity: Bool,
                 accountRepairHandler: DeveloperPortal.AccountRepairHandler = DeveloperPortal.defaultAccountRepairHandler,
                 verificationHandler: DeveloperPortal.VerificationHandler?) async throws -> (ALTAccount, ALTAppleAPISession) 
     {
-        // Keep the additional account’s identity headers scoped to its sign-in and two-factor continuation.
-        let portal = useSideStoreIdentity
-            ? DeveloperPortal(customHeaders: DeveloperPortal.shared.customHeaders.withSideStoreIdentity(true))
-            : DeveloperPortal.shared
+        // Older saved settings can contain empty identity fields. Use SideSign's
+        // defaults for every interactive login without changing the shared portal.
+        var headers = DeveloperPortal.shared.customHeaders
+        headers.grandSlam.clientAppName = SideSign.Constants.GrandSlam.clientAppName
+        headers.grandSlam.clientBundleID = SideSign.Constants.GrandSlam.clientBundleID
+        let portal = DeveloperPortal(customHeaders: headers)
         let authSession = try await portal.authenticate(
             appleID: appleID,
             password: password,

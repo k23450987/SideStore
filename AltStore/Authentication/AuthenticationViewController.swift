@@ -36,7 +36,7 @@ final class AuthenticationViewController: UIViewController
             if await AnisetteServersManager.shared.getActiveServerURLs().isEmpty {
                 let sourceURL = UserDefaults.standard.menuAnisetteList
                 do {
-                    _ = try await AnisetteServersManager.shared.syncWithRemote(sourceURLString: sourceURL, forceRemote: true)
+                    _ = try await AnisetteServersManager.shared.syncWithRemote(sourceURLString: sourceURL, forceRemote: true, updateSelection: false)
                     debugLog("AuthenticationViewController: Server list refresh request completed for sourceURL: \(sourceURL)")
                 } catch {
                     debugLog("AuthenticationViewController: Server list refresh request Failed for sourceURL: \(sourceURL) Error: \(error)")
@@ -217,9 +217,9 @@ private extension AuthenticationViewController
     
     @IBAction func cancel(_ sender: UIBarButtonItem)
     {
-        self.dismiss(animated: true) { [weak self] in
-            self?.completionHandler?(nil)
-        }
+        // Record cancellation before an in-flight response can complete the login.
+        if let completionHandler { completionHandler(nil) }
+        else { self.dismiss(animated: true) }
     }
 }
 

@@ -9,17 +9,6 @@
 import Foundation
 import SideSign
 
-extension SideSignHeaders {
-    // The pinned SideSign revision supplies identity defaults even for legacy JSON.
-    // Only additional account sign-ins use those two fields.
-    func withSideStoreIdentity(_ enabled: Bool) -> Self {
-        var headers = self
-        headers.grandSlam.clientAppName = enabled ? SideSign.Constants.GrandSlam.clientAppName : ""
-        headers.grandSlam.clientBundleID = enabled ? SideSign.Constants.GrandSlam.clientBundleID : ""
-        return headers
-    }
-}
-
 public actor SideSignConfigManager {
     public static let shared = SideSignConfigManager()
     
@@ -37,13 +26,12 @@ public actor SideSignConfigManager {
         let saved = (try? Data(contentsOf: configFileURL)).flatMap {
             try? JSONDecoder().decode(SideSignHeaders.self, from: $0)
         }
-        let config = (saved ?? SideSignHeaders()).withSideStoreIdentity(false)
+        let config = saved ?? SideSignHeaders()
         DeveloperPortal.shared.customHeaders = config
         return config
     }
     
-    public func saveConfig(_ headers: SideSignHeaders) {
-        let config = headers.withSideStoreIdentity(false)
+    public func saveConfig(_ config: SideSignHeaders) {
         let encoder = Foundation.JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         if let data = try? encoder.encode(config) {
@@ -54,7 +42,7 @@ public actor SideSignConfigManager {
     
     public func importFromFile(url: URL) throws -> SideSignHeaders {
         let data = try Data(contentsOf: url)
-        let config = try Foundation.JSONDecoder().decode(SideSignHeaders.self, from: data).withSideStoreIdentity(false)
+        let config = try Foundation.JSONDecoder().decode(SideSignHeaders.self, from: data)
         saveConfig(config)
         return config
     }
@@ -69,7 +57,7 @@ public actor SideSignConfigManager {
     @discardableResult
     public nonisolated func resetToDefaults() -> SideSignHeaders {
         deleteConfigFile()
-        let defaultConfig = SideSignHeaders().withSideStoreIdentity(false)
+        let defaultConfig = SideSignHeaders()
         DeveloperPortal.shared.customHeaders = defaultConfig
         return defaultConfig
     }

@@ -75,10 +75,11 @@ jobs:
             -o "$RUNNER_TEMP/signing-tests"
           "$RUNNER_TEMP/signing-tests"
 
-      - name: Test Anisette client info compatibility
+      - name: Test login configuration isolation and Anisette compatibility
         run: |
           xcrun swiftc -parse-as-library -swift-version 5 \
             SideStore/Core/Anisette/AnisetteClientInfo.swift \
+            SideStore/Core/Anisette/AnisetteUpdate.swift \
             scripts/ci/AnisetteClientInfoTests.swift \
             -o "$RUNNER_TEMP/anisette-tests"
           "$RUNNER_TEMP/anisette-tests"

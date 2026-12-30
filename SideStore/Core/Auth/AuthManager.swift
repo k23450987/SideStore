@@ -61,7 +61,7 @@ public final class AuthManager: @unchecked Sendable {
         keepAnisetteHeaders: Bool = true,
         keepSideSignHeaders: Bool = true
     ) async {
-        // Primary logout (including failed sign-in cleanup) never clears other
+        // Primary logout never clears other
         // accounts. Only the explicit Sign Out All Accounts action does that.
         if let directory = try? SigningAccounts.savedDirectory() {
             SigningSessionChecks.shared.reset(directory.primary)
@@ -162,7 +162,6 @@ public final class AuthManager: @unchecked Sendable {
                        anisetteData: ALTAnisetteData, 
                        xcodeVersion: String, 
                        machinePassword: String? = nil,
-                       useSideStoreIdentity: Bool = false,
                        accountRepairHandler: DeveloperPortal.AccountRepairHandler = DeveloperPortal.defaultAccountRepairHandler,
                        verificationHandler: DeveloperPortal.VerificationHandler?) async throws -> (ALTAccount, ALTAppleAPISession) 
     {
@@ -172,7 +171,6 @@ public final class AuthManager: @unchecked Sendable {
             anisetteData: anisetteData, 
             xcodeVersion: xcodeVersion, 
             machinePassword: machinePassword,
-            useSideStoreIdentity: useSideStoreIdentity,
             accountRepairHandler: accountRepairHandler, 
             verificationHandler: verificationHandler
         )

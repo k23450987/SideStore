@@ -35,7 +35,7 @@ enum SigningAccountError: LocalizedError, Equatable {
         case .inUse: return signingText("Remove this account’s apps first, or sign out to keep their account assignments.")
         case .duplicateApp: return signingText("Multiple installed apps have the same bundle ID. Refresh them individually.")
         case .invalidDirectory: return signingText("Cannot read the signing account list. No signing account was changed.")
-        case .signInRejected: return signingText("Apple rejected sign-in (-20970). Your existing accounts are unchanged. Avoid repeated attempts and keep your primary account signed in.")
+        case .signInRejected: return signingText("Apple rejected sign-in (-20970). Your existing accounts are unchanged. Avoid repeated attempts and try again later.")
         }
     }
 }

@@ -43,24 +43,24 @@ public actor OnDeviceAnisetteManager {
         provider.isReady()
     }
 
-    public func fetchAnisetteData() async throws -> ALTAnisetteData {
+    func fetchAnisetteData(update: AnisetteUpdate) async throws -> ALTAnisetteData {
         debugLog("[OnDeviceAnisetteManager] [Fetch] Fetching on-device Anisette headers...")
 
-        let identifierUUID = await AnisetteConfigManager.shared.resolveDeviceIdentifier()
+        let state = update.state
 
         var existingAdiPbData: Data? = nil
-        if let base64Blob = AnisetteConfigManager.shared.anisetteAdiBlob,
+        if let base64Blob = state.provisioning,
            let decoded = Data(base64Encoded: base64Blob, options: .ignoreUnknownCharacters),
            !decoded.isEmpty {
             existingAdiPbData = decoded
-            debugLog("[OnDeviceAnisetteManager] [Fetch] Reusing existing adi.pb from Keychain (\(decoded.count) bytes)")
+            debugLog("[OnDeviceAnisetteManager] [Fetch] Reusing existing adi.pb (\(decoded.count) bytes)")
         } else {
-            debugLog("[OnDeviceAnisetteManager] [Fetch] No existing adi.pb in Keychain -> local in-memory provisioning will be performed")
+            debugLog("[OnDeviceAnisetteManager] [Fetch] No existing adi.pb -> local in-memory provisioning will be performed")
         }
 
         let headers = await AnisetteConfigManager.shared.makeRequestHeaders()
 
-        let sourceURLString = UserDefaults.standard.menuAnisetteList.isEmpty ? AnisetteServersManager.defaultSource : UserDefaults.standard.menuAnisetteList
+        let sourceURLString = state.serverList.isEmpty ? AnisetteServersManager.defaultSource : state.serverList
         let sourceURL = URL(string: sourceURLString) ?? AppConstants.Anisette.defaultODAMetadataURL
         let fallbackURL = AppConstants.Anisette.defaultODAMetadataURL
 
@@ -68,16 +68,12 @@ public actor OnDeviceAnisetteManager {
 
         let (anisetteData, newAdiPb) = try await provider.fetchAnisetteData(
             mode: mode,
-            identifier: identifierUUID,
+            identifier: update.deviceID,
             existingAdiBlob: existingAdiPbData,
             headers: headers
         )
 
-        if let freshBlob = newAdiPb {
-            AnisetteConfigManager.shared.anisetteAdiBlob = freshBlob.base64EncodedString()
-            debugLog("[OnDeviceAnisetteManager] [Fetch] Fresh local provisioning completed -> saved new adi.pb (\(freshBlob.count) bytes) to Keychain")
-        }
-
+        update.provision(newAdiPb)
         debugLog("[OnDeviceAnisetteManager] [Fetch] SUCCESS: AnisetteData generated successfully.")
         return anisetteData
     }

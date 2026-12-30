@@ -19,7 +19,15 @@ struct SignInResult {
 
 final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext, SignInResult>, @unchecked Sendable {
     
-    private var appleIDEmailAddress: String?
+    private struct Login {
+        let appleID: String
+        let password: String
+        let account: ALTAccount
+        let session: ALTAppleAPISession
+        let anisette: AnisetteProvider.SignIn
+    }
+
+    private var registeredDevice = false
     private var requiresPostAuthFlow = false
     private let additionalSignIn: AdditionalSignIn?
     
@@ -30,7 +38,6 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     let skipResign: Bool
     let skipHowTos: Bool
     let certificateFlow: CertificateProvisioningFlow
-    let deviceRegistrationFlow: DeviceRegistrationFlow
 
     init(
         context: StandaloneOperationContext,
@@ -53,7 +60,6 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             handler: signInHandler,
             skipCertificateProvisioning: skipCertificateProvisioning
         )
-        self.deviceRegistrationFlow = DeviceRegistrationFlow(handler: signInHandler)
 
         try super.init(context: context)
         self.debugLog("""
@@ -65,10 +71,12 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
         """)
     }
 
-    private func getAnisetteData() async throws -> ALTAnisetteData {
-        try await AnisetteProvider.fetch(handler: self.anisetteServerHandler)
+    private func checkCancellation() async throws {
+        try Task.checkCancellation()
+        if self.isCancelled { throw OperationError.cancelled }
+        if await signInHandler.isSignInCancelled { throw CancellationError() }
     }
-    
+
     // Main Pipeline Execution
     override func execute(parentProgress: Progress?) async throws -> SignInResult {
         let startTime = CFAbsoluteTimeGetCurrent()
@@ -89,13 +97,8 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             return authResult
         } catch {
             self.debugLog("[SignInOperation] execute caught error during authentication: \(error). Cleaning up...")
-            // A cancelled reconnect has not replaced the original primary.
-            // Its signing key and the other accounts must stay available.
-            if additionalSignIn == nil && !SigningAccounts.configured && !AuthManager.shared.hasStoredPassword &&
-               !AuthManager.shared.hasStoredXcodeToken
-            {
-                await AuthManager.shared.signOut()
-            }
+            // All pre-commit state belongs to this attempt. Never log out an
+            // existing user or clear a certificate to clean up a failed login.
             try? await self.finalizeAuthentication(result: .failure(error))
             throw error
         }
@@ -104,129 +107,96 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
     private func startAuthentication(reportProgress: @escaping @Sendable (Int64) -> Void) async throws -> SignInResult {
         // Additional sign-ins already hold this gate. Release it before a
         // primary login's optional self-reinstall starts its own pipeline.
-        let editsPrimary = additionalSignIn == nil && SigningAccounts.configured
+        let editsPrimary = additionalSignIn == nil
         if editsPrimary { try SigningOperationGate.shared.beginEditing() }
         defer { if editsPrimary { SigningOperationGate.shared.endEditing() } }
-        let (account, session) = try await self.authenticationLoop()
-
+        let expected = editsPrimary ? try await SigningAccounts.primaryForSignIn() : nil
+        let login = try await authenticationLoop(expectedPrimary: expected)
         let stepWeight: Int64 = self.skipDeviceRegistration ? 33 : 25
         reportProgress(stepWeight)
 
-        if self.isCancelled { throw OperationError.cancelled }
-
+        try await checkCancellation()
+        let team = try await fetchTeam(for: login, expectedPrimary: expected)
+        let id = SigningAccountID(accountID: login.account.identifier, teamID: team.identifier)
+        let authorization = try PortalAuthorization(session: login.session)
+        let portal = DeveloperPortalProxy(team: team, authorization: authorization, signIn: login.anisette,
+                                          isAdditionalAccount: !editsPrimary)
+        try await checkCancellation()
+        let result: SignInResult
         if let request = additionalSignIn {
-            return try await addAccount(request, account: account, session: session)
+            result = try await addAccount(request, login: login, team: team, id: id,
+                                          authorization: authorization, portal: portal)
+        } else {
+            reportProgress(stepWeight * 2)
+            result = try await provision(team: team, session: login.session, portal: portal,
+                                         stepWeight: stepWeight, reportProgress: reportProgress)
+            guard try await SigningAccounts.primaryForSignIn() == expected else {
+                throw SigningAccountError.primaryChanged
+            }
+            try await checkCancellation()
+            try await saveTeamAndAccount(team, appleID: login.appleID, makeActive: true)
+            if let prepared = certificateFlow.pendingCertificate {
+                CertificateManager.shared.activate(prepared)
+            }
+            AuthManager.shared.adsid = login.session.dsid
+            AuthManager.shared.xcodeToken = login.session.authToken
+            AuthManager.shared.currentAppleID = login.appleID
+            AuthManager.shared.password = login.password
+            if registeredDevice { UserDefaults.standard.isDeviceRegistered = true }
+            SigningSessionChecks.shared.reset(id)
+            SigningSessionChecks.shared.session(for: id).record(.connected)
         }
-
-        // Resolve Team & Save State
-        let team = try await self.fetchTeam(for: account, session: session)
-        try await self.saveTeamAndAccount(team, makeActive: true)
-        let id = SigningAccountID(accountID: account.identifier, teamID: team.identifier)
-        SigningSessionChecks.shared.reset(id)
-        SigningSessionChecks.shared.session(for: id).record(.connected)
-        reportProgress(stepWeight * 2)
-
-        let authResult = try await self.provision(
-            team: team,
-            session: session,
-            stepWeight: stepWeight,
-            reportProgress: reportProgress
-        )
-        
-        return authResult
+        await login.anisette.commit()
+        return result
     }
 
-    private func authenticationLoop() async throws -> (account: ALTAccount, session: ALTAppleAPISession) {
-        self.verboseLog("[SignInOperation] authenticationLoop: Requesting credentials...")
+    private func authenticationLoop(expectedPrimary: SigningAccountID?) async throws -> Login {
         let handler = self.signInHandler
-        
         while true {
             let (appleID, password) = try await handler.credentials()
-            if self.isCancelled { throw OperationError.cancelled }
-            
+            try await checkCancellation()
             do {
-                let (account, session) = try await self.signIn(appleID: appleID, password: password)
-                self.debugLog("[SignInOperation] authenticationLoop: signIn succeeded.")
-                
+                let anisette = await AnisetteProvider.beginSignIn()
+                let data = try await anisette.fetch(handler: anisetteServerHandler)
+                try await checkCancellation()
+                let version = await AnisetteConfigManager.shared.resolvedXcodeVersion()
+                let (account, session) = try await AuthManager.shared.signIn(
+                    appleID: appleID, password: password, anisetteData: data, xcodeVersion: version,
+                    accountRepairHandler: { url, message in
+                        await handler.accountRepair(url: url, message: message)
+                    },
+                    verificationHandler: { request in
+                        try await handler.verificationCode(for: request)
+                    }
+                )
+                try await checkCancellation()
+                guard !account.identifier.isEmpty else { throw SigningAccountError.wrongAccount }
+                if let expectedPrimary, account.identifier != expectedPrimary.accountID {
+                    throw SigningAccountError.primaryChanged
+                }
                 await handler.handleSignInResult(.success((account, session)))
-                
-                self.requiresPostAuthFlow = true
-                return (account, session)
-            } catch SideSign.ServerError.underlyingError(code: -20970, message: _) where additionalSignIn != nil {
-                // Stop before team selection, provisioning or any account writes.
+                requiresPostAuthFlow = true
+                return Login(appleID: appleID, password: password, account: account, session: session,
+                             anisette: anisette)
+            } catch SideSign.ServerError.underlyingError(code: -20970, message: _) {
+                try await checkCancellation()
                 throw SigningAccountError.signInRejected
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
-                self.debugLog("[SignInOperation] authenticationLoop: Attempt failed with error: \(error)")
+                try await checkCancellation()
                 await handler.handleSignInResult(.failure(error))
             }
         }
     }
-    
-    private func signIn(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
-        self.appleIDEmailAddress = appleID
-        
-        let anisetteData = try await self.getAnisetteData()
-        let handler = self.signInHandler
-        
-        let xcodeVersion = await AnisetteConfigManager.shared.resolvedXcodeVersion()
 
-        let (account, session) = try await AuthManager.shared.signIn(
-            appleID: appleID,
-            password: password,
-            anisetteData: anisetteData,
-            xcodeVersion: xcodeVersion,
-            useSideStoreIdentity: additionalSignIn != nil,
-            accountRepairHandler: { url, message in
-                await handler.accountRepair(url: url, message: message)
-            },
-            verificationHandler: { request in
-                try await handler.verificationCode(for: request)
-            }
-        )
-        
-        // Only the primary flow writes the legacy single-account Keychain slots.
-        if additionalSignIn != nil { return (account, session) }
-        if let directory = try SigningAccounts.savedDirectory(), directory.primary.accountID != account.identifier {
-            throw SigningAccountError.primaryChanged
-        }
-        AuthManager.shared.adsid = session.dsid
-        AuthManager.shared.xcodeToken = session.authToken
-        AuthManager.shared.currentAppleID = appleID
-        AuthManager.shared.password = password
-        
-        return (account, session)
-    }
-
-
-    private func addAccount(_ request: AdditionalSignIn, account: ALTAccount,
-                            session: ALTAppleAPISession) async throws -> SignInResult {
-        let teams = try await ALTAppleAPI.shared.fetchTeams(for: account, session: session)
-            .filter { $0.type != .unknown && !$0.identifier.isEmpty }
-        let selection = try SigningTeamSelection.choose(accountID: account.identifier,
-                                                        teamIDs: teams.map(\.identifier),
-                                                        reconnecting: request.reconnecting)
-        var team: ALTTeam
-        switch selection {
-        case .use(let identifier):
-            guard let match = teams.first(where: { $0.identifier == identifier }) else {
-                throw SigningAccountError.wrongAccount
-            }
-            team = match
-        case .ask:
-            team = try await signInHandler.resolveTeam(teams)
-        }
-        guard teams.contains(team), team.account == nil || team.account?.identifier == account.identifier else {
-            throw SigningAccountError.wrongAccount
-        }
-        team.account = account
-        let id = SigningAccountID(accountID: account.identifier, teamID: team.identifier)
+    private func addAccount(_ request: AdditionalSignIn, login: Login, team: ALTTeam, id: SigningAccountID,
+                            authorization: PortalAuthorization, portal: DeveloperPortalProxy) async throws -> SignInResult {
         let next = try request.directory.adding(id, reconnecting: request.reconnecting)
-        let authorization = try PortalAuthorization(session: session)
-        let portal = DeveloperPortalProxy(team: team, authorization: authorization)
         let prior = try SigningVault.load(id)?.signingCertificate()
         let registration = DeviceRegistrationFlow(portal: portal)
         try await registration.registerCurrentDevice(for: team)
-        try Task.checkCancellation()
+        try await checkCancellation()
         let certificate = try await certificateFlow.additionalCertificate(for: team, portal: portal, previous: prior)
         let record = AdditionalSigningRecord(owner: id, authorization: authorization,
                                              certificate: try certificate.unencryptedP12Data())
@@ -236,22 +206,24 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
         guard try await SigningAccounts.currentDirectory() == request.directory else {
             throw SigningAccountError.primaryChanged
         }
-        try await saveTeamAndAccount(team, makeActive: false)
+        try await checkCancellation()
+        try await saveTeamAndAccount(team, appleID: login.appleID, makeActive: false)
         try SigningAccounts.store(record, in: next)
-        return SignInResult(team: team, certificate: certificate, session: session)
+        return SignInResult(team: team, certificate: certificate, session: login.session)
     }
 
     private func provision(team: ALTTeam,
                            session: ALTAppleAPISession,
+                           portal: DeveloperPortalProxy,
                            stepWeight: Int64,
                            reportProgress: @escaping @Sendable (Int64) -> Void) async throws -> SignInResult
     {
-        if self.isCancelled { throw OperationError.cancelled }
+        try await checkCancellation()
 
         // 1. Resolve Certificate (Custom vs Developer Portal)
         self.verboseLog("[SignInOperation] Resolving signing certificate...")
         let resolvedCertificate: ALTCertificate?
-        if let certificate = try await self.certificateFlow.resolveCertificate(for: team) {
+        if let certificate = try await self.certificateFlow.resolveCertificate(for: team, portal: portal) {
             self.debugLog("[SignInOperation] Resolved signing certificate (serial: \(certificate.serialNumber)).")
             resolvedCertificate = certificate
         } else {
@@ -263,8 +235,10 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
         // 2. Register Current Device
         if !self.skipDeviceRegistration {
             self.verboseLog("[SignInOperation] Registering current device...")
-            if let device = try await self.deviceRegistrationFlow.registerCurrentDevice(for: team) {
-                self.debugLog("[SignInOperation] Registered current device UDID: \(device.identifier).")
+            try await checkCancellation()
+            let registration = DeviceRegistrationFlow(handler: signInHandler, portal: portal)
+            if try await registration.registerCurrentDevice(for: team) != nil {
+                registeredDevice = true
                 reportProgress(stepWeight * 3)
             } else {
                 self.debugLog("[SignInOperation] Device registration skipped by user.")
@@ -325,7 +299,7 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
 // Persistence Helpers
 private extension SignInOperation {
 
-    private func saveTeamAndAccount(_ altTeam: ALTTeam, makeActive: Bool = false) async throws {
+    private func saveTeamAndAccount(_ altTeam: ALTTeam, appleID: String, makeActive: Bool) async throws {
         let context = self.context.dbBackgroundContext
         try await context.perform {
             let account: Account
@@ -337,12 +311,12 @@ private extension SignInOperation {
             } else if let altAccount = altTeam.account {
                 account = Account(altAccount, context: context)
             } else {
-                let altAccount = ALTAccount(appleID: self.appleIDEmailAddress ?? "", identifier: accountIdentifier)
+                let altAccount = ALTAccount(appleID: appleID, identifier: accountIdentifier)
                 account = Account(altAccount, context: context)
             }
             
             if let tempTeam = Team.first(satisfying: NSPredicate(format: "%K == %@", #keyPath(Team.identifier), altTeam.identifier), in: context) {
-                if !makeActive && (tempTeam.isActiveTeam || tempTeam.account?.identifier != accountIdentifier) {
+                if (!makeActive && tempTeam.isActiveTeam) || tempTeam.account?.identifier != accountIdentifier {
                     throw SigningAccountError.wrongAccount
                 }
                 team = tempTeam
@@ -354,9 +328,7 @@ private extension SignInOperation {
                 account.update(account: altAccount)
             }
 
-            if let providedEmailAddress = self.appleIDEmailAddress {
-                account.appleID = providedEmailAddress
-            }
+            account.appleID = appleID
             
             team.update(team: altTeam)
             
@@ -378,41 +350,43 @@ private extension SignInOperation {
                 for otherTeam in otherTeams {
                     otherTeam.isActiveTeam = false
                 }
-
-                // Preserve the default for this team and OS even while the local check is off.
+            }
+            try Task.checkCancellation()
+            try context.save()
+            if makeActive {
                 let hasAppLimit = team.type == .free && ProcessInfo.processInfo.sparseRestorePatched
                 UserDefaults.standard.activeAppsLimit = hasAppLimit ? InstalledApp.freeAccountActiveAppsLimit : nil
             }
-            
-            try context.save()
         }
     }
 
-
-
-    private func fetchTeam(for account: ALTAccount, session: ALTAppleAPISession) async throws -> ALTTeam {
-        self.verboseLog("[SignInOperation] fetchTeam: Requesting teams from Apple...")
-        let teams = try await DeveloperPortalProxy.shared.fetchTeams(for: account)
-        
-        guard !teams.isEmpty else {
-            throw DeveloperPortalError.noTeams
+    private func fetchTeam(for login: Login, expectedPrimary: SigningAccountID?) async throws -> ALTTeam {
+        // Use the pending session, never the previously saved primary's credentials.
+        let teams = try await ALTAppleAPI.shared.fetchTeams(for: login.account, session: login.session)
+            .filter { $0.type != .unknown && !$0.identifier.isEmpty }
+        try await checkCancellation()
+        let selection: SigningTeamSelection
+        do {
+            selection = try SigningTeamSelection.choose(accountID: login.account.identifier,
+                                                         teamIDs: teams.map(\.identifier),
+                                                         reconnecting: expectedPrimary ?? additionalSignIn?.reconnecting)
+        } catch SigningAccountError.wrongAccount where expectedPrimary != nil {
+            throw SigningAccountError.primaryChanged
         }
-        
-        if let directory = try SigningAccounts.savedDirectory() {
-            guard let primary = teams.first(where: { $0.identifier == directory.primary.teamID }) else {
-                throw SigningAccountError.primaryChanged
+        var team: ALTTeam
+        switch selection {
+        case .use(let identifier):
+            guard let match = teams.first(where: { $0.identifier == identifier }) else {
+                throw SigningAccountError.wrongAccount
             }
-            return primary
+            team = match
+        case .ask:
+            team = try await signInHandler.resolveTeam(teams)
         }
-        let selectedTeam: ALTTeam
-        if teams.count == 1 {
-            selectedTeam = teams[0]
-        } else {
-            self.debugLog("[SignInOperation] Multiple teams found (\(teams.count)). Prompting user for team selection...")
-            selectedTeam = try await self.signInHandler.resolveTeam(teams)
+        guard teams.contains(team), team.account == nil || team.account?.identifier == login.account.identifier else {
+            throw SigningAccountError.wrongAccount
         }
-        
-        self.debugLog("[SignInOperation] fetchTeam completed successfully ('\(selectedTeam.name)').")
-        return selectedTeam
+        team.account = login.account
+        return team
     }
 }

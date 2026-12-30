@@ -9,7 +9,7 @@
 "Additional Account" = "Additional Account";
 "Additional Accounts" = "Additional Accounts";
 "All accounts will need to sign in again. Signing keys and app assignments will be kept." = "All accounts will need to sign in again. Signing keys and app assignments will be kept.";
-"Apple rejected sign-in (-20970). Your existing accounts are unchanged. Avoid repeated attempts and keep your primary account signed in." = "Apple rejected sign-in (-20970). Your existing accounts are unchanged. Avoid repeated attempts and keep your primary account signed in.";
+"Apple rejected sign-in (-20970). Your existing accounts are unchanged. Avoid repeated attempts and try again later." = "Apple rejected sign-in (-20970). Your existing accounts are unchanged. Avoid repeated attempts and try again later.";
 "apps" = "apps";
 "Apps" = "Apps";
 "Cancel" = "Cancel";

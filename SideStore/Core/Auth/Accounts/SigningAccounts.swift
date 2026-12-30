@@ -16,8 +16,13 @@ struct PortalAuthorization: Codable, Sendable {
         token = session.authToken
     }
 
-    func session() async throws -> ALTAppleAPISession {
-        let anisette = try await AnisetteProvider.fetch()
+    func session(signIn: AnisetteProvider.SignIn? = nil) async throws -> ALTAppleAPISession {
+        let anisette: ALTAnisetteData
+        if let signIn {
+            anisette = try await signIn.fetch()
+        } else {
+            anisette = try await AnisetteProvider.fetch()
+        }
         let version = await AnisetteConfigManager.shared.resolvedXcodeVersion()
         return ALTAppleAPISession(dsid: dsid, authToken: token, anisetteData: anisette, xcodeVersion: version)
     }
@@ -163,13 +168,24 @@ enum SigningAccounts {
         return directory
     }
 
-    static func currentDirectory() async throws -> SigningDirectory {
-        let stored = try savedDirectory()
-        let primary = try await DatabaseManager.shared.persistentContainer.performBackgroundTask { context -> SigningAccountID? in
+    private static func activePrimary() async throws -> SigningAccountID? {
+        try await DatabaseManager.shared.persistentContainer.performBackgroundTask { context -> SigningAccountID? in
             guard let team = DatabaseManager.shared.activeTeam(in: context) else { return nil }
             guard let account = team.account, account.isActiveAccount else { throw OperationError.notAuthenticated }
             return SigningAccountID(accountID: account.identifier, teamID: team.identifier)
         }
+    }
+
+    static func primaryForSignIn() async throws -> SigningAccountID? {
+        if configured { return try await currentDirectory().primary }
+        // A legacy single-account install may have no directory yet.
+        guard AuthManager.shared.isAuthenticated else { return nil }
+        return try await activePrimary()
+    }
+
+    static func currentDirectory() async throws -> SigningDirectory {
+        let stored = try savedDirectory()
+        let primary = try await activePrimary()
         // A signed-out primary still owns SideStore. Don't promote another team.
         if let stored {
             guard primary == nil || stored.primary == primary else { throw SigningAccountError.primaryChanged }
