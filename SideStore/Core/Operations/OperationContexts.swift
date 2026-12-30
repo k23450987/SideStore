@@ -294,8 +294,12 @@ class InstallAppOperationContext: PipelineOperationContext
 
     func setDownloadedApp(_ app: ALTApplication) async throws {
         if let batch = signing.pendingInstall {
-            signing = try await batch.resolve(.install(app), updating: nil, handler: handler, in: dbBackgroundContext)
+            guard !app.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw OperationError.missingAppBundle(reason: "The downloaded app has no bundle identifier.")
+            }
+            try Task.checkCancellation()
             bundleIdentifier = app.bundleIdentifier
+            signing = try await batch.resolve(.install(app), updating: nil, handler: handler, in: dbBackgroundContext)
         }
         targetAppBundle = app
     }

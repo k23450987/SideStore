@@ -51,18 +51,17 @@ actor SigningBatch {
     func resolve(_ operation: AppOperation, updating appID: NSManagedObjectID?,
                  handler: PipelineExecutionHandler, in context: NSManagedObjectContext) async throws -> SigningAssignment {
         let usePrimary = SigningAssignment(signer: primary, existingBundleID: nil)
+        // Even with one account, verification needs the ID from the extracted IPA.
+        // Never look up an owner or present a picker for a download placeholder.
+        if case .install = operation, (operation.app as? AnyApp)?.isBundleIdentifierPlaceholder == true {
+            return SigningAssignment(signer: primary, existingBundleID: nil, pendingInstall: self)
+        }
         guard let directory else { return usePrimary }
         switch operation {
         case .deleteApp, .removeApp, .removeDeactivatedApp:
             // These operate on an exact installed ID and require no signing credentials.
             return usePrimary
         default: break
-        }
-
-        // Raw download links have only a filename until the IPA is unpacked.
-        // It must never select a signing team or match an existing app.
-        if case .install = operation, (operation.app as? AnyApp)?.isBundleIdentifierPlaceholder == true {
-            return SigningAssignment(signer: primary, existingBundleID: nil, pendingInstall: self)
         }
 
         let bundleID = operation.bundleIdentifier

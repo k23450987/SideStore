@@ -478,7 +478,8 @@ final class AppManager: ObservableObject, @unchecked Sendable
                 return AnyApp(name: appName, bundleIdentifier: bundleID, url: url, storeApp: nil)
             }
             let name = url.deletingPathExtension().lastPathComponent
-            var app = AnyApp(name: name, bundleIdentifier: name, url: url, storeApp: nil)
+            // This is only a progress key. A filename can also be a real installed app's ID.
+            var app = AnyApp(name: name, bundleIdentifier: "pending.\(UUID().uuidString)", url: url, storeApp: nil)
             app.isBundleIdentifierPlaceholder = true
             return app
         }
